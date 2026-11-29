@@ -1,24 +1,40 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import Home from "./Home";
 
-const loaded = vi.hoisted(() => ({ prep: vi.fn(), conversation: vi.fn() }));
+const loaded = vi.hoisted(() => ({ scenes: vi.fn(), prep: vi.fn(), conversation: vi.fn() }));
+const claim = vi.hoisted(() => vi.fn());
+const activity = vi.hoisted(() => ({ streakDays: 12 as number | undefined }));
+vi.mock("./Scenes", () => { loaded.scenes(); return { default: () => null }; });
 vi.mock("./PracticePrep", () => { loaded.prep(); return { default: () => null }; });
 vi.mock("./Conversation", () => { loaded.conversation(); return { default: () => null }; });
 vi.mock("../components/DailyScenePick", () => ({ DailyScenePick: () => null }));
-vi.mock("../components/DailyGoal", () => ({ DailyGoal: () => null }));
+vi.mock("../hooks/useProfileData", () => ({
+  useProfileData: () => ({ stats: { today_goal: 3, today_count: 3, streak_days: activity.streakDays }, errors: [], reload: vi.fn() }),
+}));
+vi.mock("../hooks/useRewardWallet", () => ({
+  useRewardWallet: () => ({
+    wallet: { date: "2026-11-29", streak: 4, coins: 25, checkin_coins: 5, checked_in: false,
+      goal_count: 3, goal_target: 3, goal_coins: 15, goal_claimed: false, weekly: { goals: [] } },
+    pending: false, notice: "", error: "", refresh: vi.fn(), change: claim,
+  }),
+}));
 vi.mock("../components/BackendStatus", () => ({ BackendStatus: () => null }));
 vi.mock("../components/FeedbackEntry", () => ({ PipFeedbackBubble: () => null }));
 
-it("preloads the prep page linked by the main practice button", async () => {
+afterEach(() => { activity.streakDays = 12; });
+
+it("routes speaking and vocabulary review to different destinations and preloads the scenes", async () => {
   render(<MemoryRouter><Home /></MemoryRouter>);
-  const link = screen.getByRole("link", { name: "开始语音练习" });
-  expect(link).toHaveAttribute("href", "/prepare/cafe");
+  const link = screen.getByRole("link", { name: "选个场景" });
+  expect(link).toHaveAttribute("href", "/scenes");
+  expect(screen.getByRole("link", { name: "重温表达" })).toHaveAttribute("href", "/words#wordbag-review");
   try {
     vi.stubGlobal("navigator", { connection: { saveData: true } });
     fireEvent.focus(link);
     await vi.dynamicImportSettled();
+    expect(loaded.scenes).not.toHaveBeenCalled();
     expect(loaded.prep).not.toHaveBeenCalled();
     expect(loaded.conversation).not.toHaveBeenCalled();
   } finally {
@@ -26,6 +42,53 @@ it("preloads the prep page linked by the main practice button", async () => {
   }
   fireEvent.focus(link);
   await vi.dynamicImportSettled();
-  expect(loaded.prep).toHaveBeenCalledOnce();
+  expect(loaded.scenes).toHaveBeenCalledOnce();
+  expect(loaded.prep).not.toHaveBeenCalled();
   expect(loaded.conversation).not.toHaveBeenCalled();
+});
+
+it("shows the practice streak and check-in in the hero and keeps daily rewards below", () => {
+  render(<MemoryRouter><Home /></MemoryRouter>);
+  const hero = within(screen.getByRole("region", { name: "今天，开口就好。" }));
+  const checkIn = within(hero.getByRole("region", { name: "每日签到" }));
+  expect(checkIn.getByText("12")).toBeVisible();
+  expect(checkIn.getByText("连续练习")).toBeVisible();
+  expect(checkIn.getByText("4")).toBeVisible();
+  fireEvent.click(checkIn.getByRole("button", { name: "签到 +5 金币" }));
+  expect(claim).toHaveBeenCalledWith("/checkin?expected_day=2026-11-29", { method: "POST" }, expect.any(String));
+  expect(hero.queryByRole("link", { name: /逛商店/ })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /逛商店/ })).toHaveAttribute("href", "/me?tab=shop");
+  expect(screen.getByRole("link", { name: /本周挑战/ })).toHaveAttribute("href", "/me?tab=shop#weekly-challenges");
+  expect(screen.getByRole("button", { name: "领目标奖 +15 金币" })).toBeEnabled();
+});
+
+it("only flips changed practice digits after a previously loaded streak", () => {
+  activity.streakDays = undefined;
+  const { rerender } = render(<MemoryRouter><Home /></MemoryRouter>);
+  const checkIn = screen.getByRole("region", { name: "每日签到" });
+  const redraw = () => rerender(<MemoryRouter><Home /></MemoryRouter>);
+  activity.streakDays = 12;
+  redraw();
+  expect(checkIn.querySelectorAll(".home-calendar-digit")).toHaveLength(2);
+  expect(checkIn.querySelector(".home-calendar-fold")).toBeNull();
+
+  fireEvent.click(within(checkIn).getByRole("button", { name: "签到 +5 金币" }));
+  expect(checkIn.querySelector(".home-calendar-fold")).toBeNull();
+
+  activity.streakDays = undefined;
+  redraw();
+  activity.streakDays = 13;
+  redraw();
+  expect(within(checkIn).getByText("13")).toBeVisible();
+  expect(checkIn.querySelectorAll(".home-calendar-digit:has(.home-calendar-fold)")).toHaveLength(1);
+
+  const previousLeaf = checkIn.querySelector(".home-calendar-fold");
+  redraw();
+  expect(checkIn.querySelector(".home-calendar-fold")).toBe(previousLeaf);
+
+  activity.streakDays = undefined;
+  redraw();
+  activity.streakDays = 13;
+  redraw();
+  expect(checkIn.querySelector(".home-calendar-fold")).toBeNull();
 });

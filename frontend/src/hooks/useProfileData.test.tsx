@@ -8,6 +8,8 @@ const api = vi.hoisted(() => ({
 vi.mock("../lib/api", () => api);
 import { useProfileData } from "./useProfileData";
 import { invalidateProgress } from "../lib/progressCache";
+import { invalidateGuestIdentity } from "../lib/authToken";
+import { rotateClientId } from "../lib/clientId";
 beforeEach(() => {
   vi.resetAllMocks();
   api.getSessions.mockResolvedValue([]);
@@ -59,6 +61,24 @@ it("paints a stored profile snapshot while its refresh is still pending",async()
   expect(second.result.current.status).toBe("ready");
   expect(second.result.current.stats?.level).toBe(3);
   second.unmount();
+});
+
+it("clears the old practice streak from the mounted profile and the guest cache when the guest changes", async () => {
+  rotateClientId();
+  api.getStats.mockResolvedValue({ streak_days: 12 });
+  const first = renderHook(() => useProfileData(null, false));
+  await waitFor(() => expect(first.result.current.stats?.streak_days).toBe(12));
+
+  api.getStats.mockReturnValue(new Promise(() => {}));
+  act(() => { rotateClientId(); invalidateGuestIdentity(); });
+  expect(first.result.current.stats).toBeNull();
+  first.unmount();
+
+  const next = renderHook(() => useProfileData(null, false));
+  expect(next.result.current.stats).toBeNull();
+  api.getStats.mockResolvedValue({ streak_days: 0 });
+  act(() => next.result.current.reload());
+  await waitFor(() => expect(next.result.current.stats?.streak_days).toBe(0));
 });
 
 it("loads only the hero statistics for the voice settings tab",async()=>{

@@ -1,13 +1,14 @@
+import type { ReactNode } from "react";
 import { ArrowRight, Target } from "lucide-react";
 import { Link } from "react-router-dom";
-import { useProfileData } from "../hooks/useProfileData";
-import { useAuth } from "../store/auth";
-import { PracticeRewards } from "./PracticeRewards";
+import type { Stats } from "../lib/api";
 
-export function DailyGoal() {
-  const owner = useAuth((s) => s.user?.id ?? null);
-  const { stats, errors, reload } = useProfileData(owner, false);
-  const error = errors.includes("stats");
+export function DailyGoal({ stats, error, reload, children }: {
+  stats: Stats | null;
+  error: boolean;
+  reload: () => void;
+  children: ReactNode;
+}) {
   const goal = stats?.today_goal ?? 3;
   return (
     <aside className="daily-goal">
@@ -53,7 +54,7 @@ export function DailyGoal() {
         查看学习进度
         <ArrowRight />
       </Link>
-      <PracticeRewards practiceCount={stats?.today_count} />
+      {children}
     </aside>
   );
 }

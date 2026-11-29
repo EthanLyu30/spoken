@@ -1,9 +1,11 @@
 import type { PracticeRecord, SessionSummary, Stats } from "./api";
+import { getClientId } from "./clientId";
 import { learningDay } from "./learningDay";
 
 /** Last successful profile snapshot; stale data paints first, then revalidates. */
 export interface ProfileSnapshot {
   owner: number | null;
+  identity: string;
   at: number;
   day: string;
   sessions: SessionSummary[];
@@ -17,7 +19,11 @@ function key(owner: number | null): string {
   return PREFIX + (owner === null ? "guest" : String(owner));
 }
 
-export function readProfileCache(owner: number | null): ProfileSnapshot | undefined {
+export function profileIdentity(owner: number | null): string {
+  return owner === null ? `guest:${getClientId()}` : `account:${owner}`;
+}
+
+export function readProfileCache(owner: number | null, identity: string): ProfileSnapshot | undefined {
   if (typeof sessionStorage === "undefined") return undefined;
   try {
     const parsed = JSON.parse(sessionStorage.getItem(key(owner)) ?? "null") as
@@ -26,6 +32,7 @@ export function readProfileCache(owner: number | null): ProfileSnapshot | undefi
     if (
       !parsed ||
       parsed.owner !== owner ||
+      (owner === null && parsed.identity !== identity) ||
       typeof parsed.at !== "number" ||
       typeof parsed.day !== "string" ||
       !Array.isArray(parsed.sessions) ||
@@ -38,6 +45,7 @@ export function readProfileCache(owner: number | null): ProfileSnapshot | undefi
     }
     return {
       owner,
+      identity,
       at: parsed.at,
       day: parsed.day,
       // Stats are day-scoped; keep history readable across midnight but do not
@@ -53,6 +61,7 @@ export function readProfileCache(owner: number | null): ProfileSnapshot | undefi
 
 export function writeProfileCache(
   owner: number | null,
+  identity: string,
   values: Pick<ProfileSnapshot, "sessions" | "practice" | "stats">,
   day = learningDay(),
 ): void {
@@ -60,6 +69,7 @@ export function writeProfileCache(
   try {
     const entry: ProfileSnapshot = {
       owner,
+      identity,
       at: Date.now(),
       day,
       sessions: values.sessions,

@@ -1102,15 +1102,7 @@
   .mobile-bottom-nav a {
     min-height: 48px;
   }
-  .home-hero {
-    min-height: 0;
-    height: auto;
-    padding-top: 0;
-    background: none;
-  }
-  .home-hero::before {
-    content: "";
-    display: block;
+  .hero-illustration {
     height: 200px;
     background: var(--bg) url("./assets/cafe-hero-1200.webp") right center / auto 285px
       no-repeat;
@@ -1469,7 +1461,7 @@
   }
 }
 @media (max-width: 360px) {
-  .home-hero::before {
+  .hero-illustration {
     height: 180px;
     background-size: auto 260px;
   }

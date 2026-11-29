@@ -2,12 +2,18 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { PracticeRewards } from "./PracticeRewards";
+import Home from "../pages/Home";
 import RewardShop from "../pages/RewardShop";
 import { invalidateGuestIdentity } from "../lib/authToken";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("../lib/api", async load => ({ ...(await load<object>()), request }));
+vi.mock("../hooks/useProfileData", () => ({
+  useProfileData: () => ({ stats: { streak_days: 12, today_count: 3, today_goal: 3 }, errors: [], reload: vi.fn() }),
+}));
+vi.mock("./DailyScenePick", () => ({ DailyScenePick: () => null }));
+vi.mock("./BackendStatus", () => ({ BackendStatus: () => null }));
+vi.mock("./FeedbackEntry", () => ({ PipFeedbackBubble: () => null }));
 
 function freshWallet() {
   return {
@@ -48,16 +54,20 @@ afterEach(() => { cleanup(); invalidateGuestIdentity(); });
 
 function openPage(path: string) {
   return render(<MemoryRouter initialEntries={[path]}><Routes>
-    <Route path="/" element={<PracticeRewards />} /><Route path="/me" element={<RewardShop />} />
+    <Route path="/" element={<Home />} /><Route path="/me" element={<RewardShop />} />
   </Routes></MemoryRouter>);
 }
 
 it("keeps check-in, streak and daily claims on Home and opens a dedicated shop", async () => {
   const user = userEvent.setup();
   openPage("/");
-  expect(screen.getByRole("heading", { name: "每日签到" })).toBeVisible();
+  const checkIn = screen.getByRole("region", { name: "每日签到" });
+  expect(within(checkIn).getByText("12")).toBeVisible();
   await user.click(await screen.findByRole("button", { name: "签到 +5 金币" }));
   expect(await screen.findByRole("button", { name: "今日已签到" })).toBeDisabled();
+  expect(within(checkIn).getByText("12")).toBeVisible();
+  expect(within(checkIn).getByText("4")).toBeVisible();
+  expect(checkIn.querySelector(".home-calendar-fold")).toBeNull();
   await user.click(screen.getByRole("button", { name: "领目标奖 +15 金币" }));
   expect(await screen.findByText("140 金币")).toBeVisible();
   expect(screen.queryByText("围巾 Pip")).not.toBeInTheDocument();

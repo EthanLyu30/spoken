@@ -1380,16 +1380,15 @@
   font-size: 11px;
 }
 .home-hero {
-  height: 430px;
-  background: #fffcf7 url("./assets/cafe-hero-1672.webp") right center / auto 670px
-    no-repeat;
+  background: var(--bg);
 }
 .hero-inner {
-  width: calc(100% - 160px);
-  max-width: 1280px;
+  display: grid;
+  gap: 21px;
+  width: calc(100% - 36px);
   margin: auto;
-  padding-top: 58px;
 }
+.hero-copy { min-width: 0; }
 .hero-kicker {
   display: flex;
   align-items: center;
@@ -1405,7 +1404,7 @@
 }
 .app-route .home-page .hero-inner h1 {
   margin-top: 23px;
-  font-size: 72px;
+  font-size: clamp(48px, 4.65vw, 72px);
   line-height: 1.4;
   font-weight: 850;
   letter-spacing: -3px;
@@ -1416,17 +1415,19 @@
   color: var(--muted);
 }
 .hero-actions {
-  display: flex;
-  align-items: flex-start;
-  gap: 17px;
-  margin-top: 27px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px;
+  width: min(100%, 455px);
+  margin-top: 26px;
 }
 .hero-actions .ui-button,
 .hero-actions .ui-secondary {
-  min-height: 68px;
-  min-width: 272px;
-  font-size: 21px;
-  padding: 12px 28px;
+  min-height: 62px;
+  width: 100%;
+  font-size: 20px;
+  padding: 12px 16px;
   border-radius: 40px;
 }
 .hero-actions svg {
@@ -1439,6 +1440,41 @@
   margin-top: 7px;
   font-size: 12px;
   color: var(--muted);
+}
+@media (width > 900px) {
+  .home-hero {
+    --hero-gutter: max(76px, calc((100% - 1280px) / 2));
+    --hero-copy-width: clamp(390px, 37vw, 566px);
+    --hero-signin-width: clamp(174px, 14vw, 226px);
+    --hero-gap: clamp(20px, 1.65vw, 28px);
+    display: grid;
+    grid-template-columns: var(--hero-gutter) minmax(0, var(--hero-copy-width)) var(--hero-gap) var(--hero-signin-width) var(--hero-gap) minmax(0, 1fr);
+    min-height: 430px;
+  }
+  .hero-inner {
+    grid-area: 1 / 2 / 2 / 5;
+    grid-template-columns: minmax(0, 1fr) var(--hero-signin-width);
+    align-items: center;
+    gap: var(--hero-gap);
+    width: 100%;
+    padding-block: 58px;
+  }
+  .hero-illustration {
+    grid-area: 1 / 6 / 2 / 7;
+    background: url("./assets/cafe-hero-1672.webp") right center / auto clamp(500px, 46vw, 670px) no-repeat;
+    mask-image: linear-gradient(to right, transparent, #000 clamp(50px, 6vw, 104px));
+  }
+}
+@media (900px < width < 1200px) {
+  .home-hero {
+    grid-template-columns: var(--hero-gutter) minmax(0, clamp(370px, 45vw, 480px)) var(--hero-gap) minmax(0, 1fr);
+  }
+  .hero-inner { grid-column: 2; grid-template-columns: minmax(0, 1fr); }
+  .hero-illustration {
+    grid-column: 4;
+    background-size: auto 100%;
+    mask-image: linear-gradient(to right, transparent, #000 38px);
+  }
 }
 .app-route .home-content {
   padding-top: 0;
@@ -2257,19 +2293,6 @@
   .practice-composer > div:last-child p {
     font-size: 9px;
   }
-  .home-hero {
-    height: auto;
-    min-height: 435px;
-    background-image: image-set(url("./assets/cafe-hero-768.webp") 1x, url("./assets/cafe-hero-1200.webp") 2x);
-    background-size: auto 410px;
-    background-position: 70% top;
-    padding-top: 205px;
-  }
-  .hero-inner {
-    width: calc(100% - 36px);
-    padding: 22px 0;
-    background: var(--bg);
-  }
   .hero-kicker {
     font-size: 10px;
   }
@@ -2285,10 +2308,6 @@
   .hero-actions {
     gap: 10px;
     margin-top: 20px;
-  }
-  .hero-actions > a,
-  .hero-actions > div {
-    flex: 1;
   }
   .hero-actions .ui-button,
   .hero-actions .ui-secondary {

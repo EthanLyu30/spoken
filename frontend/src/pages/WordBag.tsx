@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { ArrowLeft, ArrowUpRight, BookOpen, Check, Clock, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
 import { Buddy } from "../components/Buddy";
@@ -26,6 +26,7 @@ export default function WordBag() {
 }
 
 function WordBagContent() {
+  const { hash, key: locationKey } = useLocation();
   const words = useWords((s) => s.words);
   const fetchedOnce = useWords((s) => s.fetchedOnce);
   const error = useWords((s) => s.error);
@@ -46,6 +47,7 @@ function WordBagContent() {
   const [topicNotice, setTopicNotice] = useState("");
   const [, updateClock] = useState(Date.now);
   const listHeading = useRef<HTMLHeadingElement>(null);
+  const reviewPlan = useRef<HTMLElement>(null);
   const returnFocus = useRef(false);
   const lastRefreshRef = useRef(Date.now());
   const viewingList = !deck && !retesting;
@@ -55,6 +57,10 @@ function WordBagContent() {
     returnFocus.current = false;
     listHeading.current?.focus();
   }, [viewingList]);
+
+  useEffect(() => {
+    if (hash === "#wordbag-review") reviewPlan.current?.focus();
+  }, [hash, locationKey]);
 
   useEffect(() => {
     ensureLoaded();
@@ -164,7 +170,7 @@ function WordBagContent() {
           <div className="wordbag-hero-copy">
             <p className="wordbag-hero-kicker">生词本 <span aria-hidden="true">/</span> 今日安排</p>
             <h1 id="wordbag-title" ref={listHeading} tabIndex={-1}><span>把好表达，</span><span>留给下次用。</span></h1>
-            <div className="wordbag-plan" aria-label="学习与复习">
+            <section id="wordbag-review" ref={reviewPlan} tabIndex={-1} className="wordbag-plan" aria-label="学习与复习">
               <p className="wordbag-scope">当前范围 · {scope}</p>
               {(fetchedOnce || hasCache) && <div className="wordbag-queue-actions">
                 <button type="button" className={newWords.length ? "ui-button" : "ui-secondary"}
@@ -181,7 +187,7 @@ function WordBagContent() {
                 {chooseEarly && <button type="button" className="ui-link" onClick={() => startRound(learned, "early")}>提前复习 {learned.length}</button>}
                 <button type="button" className="ui-link" onClick={() => setRetesting(true)}><RotateCcw size={15} aria-hidden="true" /> 重测已有收藏</button>
               </div>}
-            </div>
+            </section>
           </div>
           <WordBagArtwork scenarioId={artworkScene} />
         </section>

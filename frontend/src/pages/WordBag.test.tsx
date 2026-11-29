@@ -59,6 +59,14 @@ it("allows the first word to be added to an empty bag", async () => {
   expect(collect).toHaveBeenCalledWith({ text: "recommend", kind: "word" });
 });
 
+it("focuses the vocabulary review area from Home even when no items are due", () => {
+  render(<MemoryRouter initialEntries={["/words#wordbag-review"]}><WordBag /></MemoryRouter>);
+  const plan = screen.getByRole("region", { name: "学习与复习" });
+  expect(plan).toHaveFocus();
+  expect(within(plan).getByRole("button", { name: "复习到期表达 0" })).toBeDisabled();
+  expect(within(plan).getByRole("button", { name: "重测已有收藏" })).toBeEnabled();
+});
+
 it("teaches a new expression before recall and keeps it pending until its first rating is saved", async () => {
   const word = { id: 1, text: "layover", meaning: "转机停留", example: "I have a short layover.",
     scenario_id: "airport", kind: "word", mastered: false, created_at: "2026-11-25", due_at: "2026-11-25" };
