@@ -5,7 +5,8 @@ import { WordBagFilters } from "./WordBagFilters";
 
 it("shows the available topics when refresh removes the need for a search field", async () => {
   const topics = ["咖啡馆", "机场", "酒店", "面试", "商务", "问路", "购物"];
-  const props = { topic: "", familiarity: "", mode: "translate" as const, onTopic: vi.fn(), onFamiliarity: vi.fn(), onMode: vi.fn() };
+  const props = { topic: "", kind: "all" as const, familiarity: "", mode: "translate" as const,
+    onTopic: vi.fn(), onKind: vi.fn(), onFamiliarity: vi.fn(), onMode: vi.fn() };
   const user = userEvent.setup();
   const view = render(<WordBagFilters {...props} topics={topics} />);
   await user.click(screen.getByRole("button", { name: "筛选与题型" }));

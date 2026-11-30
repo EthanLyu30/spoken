@@ -1,9 +1,9 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 import WordBag from "./WordBag";
-import { checkWordTranslation, prepareWordTranslation } from "../lib/api";
+import { ApiError, checkWordTranslation, prepareWordTranslation } from "../lib/api";
 import { useWords } from "../store/words";
 vi.mock("../lib/speech", () => ({ speakText: vi.fn() }));
 vi.mock("../lib/api", async importOriginal => ({
@@ -30,6 +30,10 @@ async function pickTopic(user: ReturnType<typeof userEvent.setup>, name: string)
   await openFilters(user);
   await user.click(within(screen.getByRole("group", { name: "话题" })).getByRole("button", { name }));
 }
+async function pickKind(user: ReturnType<typeof userEvent.setup>, name: "全部" | "单词与短语" | "句子") {
+  await openFilters(user);
+  await user.click(within(screen.getByRole("group", { name: "表达类型" })).getByRole("button", { name }));
+}
 beforeEach(() => {
   collect.mockReset();
   review.mockReset();
@@ -37,6 +41,10 @@ beforeEach(() => {
   vi.mocked(prepareWordTranslation).mockReset();
   useWords.setState({
     words: [],
+    topics: [],
+    topicsError: false,
+    refreshTopics: vi.fn().mockResolvedValue(undefined),
+    define: vi.fn().mockResolvedValue(undefined),
     fetchedOnce: true,
     error: false,
     ensureLoaded: vi.fn(),
@@ -53,10 +61,119 @@ it("allows the first word to be added to an empty bag", async () => {
     </MemoryRouter>,
   );
   await user.type(
-    screen.getByRole("textbox", { name: "添加单词" }),
+    screen.getByRole("textbox", { name: "添加表达" }),
     "recommend{Enter}",
   );
-  expect(collect).toHaveBeenCalledWith({ text: "recommend", kind: "word" });
+  expect(collect).toHaveBeenCalledWith({ text: "recommend", kind: "word", defer_definition: true }, expect.any(Function));
+});
+
+it("lists words, phrases and sentences together and filters the review queue with the selected type", async () => {
+  const row = { meaning: "释义", example: "An example.", scenario_id: "airport", mastered: false,
+    created_at: last_reviewed, last_reviewed };
+  useWords.setState({ words: [
+    { ...row, id: 1, text: "layover", kind: "word" }, { ...row, id: 2, text: "boarding pass", kind: "phrase" },
+    { ...row, id: 3, text: "Where is the gate?", kind: "sentence" },
+  ] });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  expect(screen.getByText("layover")).toBeVisible();
+  expect(screen.getByText("Where is the gate?")).toBeVisible();
+  await pickKind(user, "单词与短语");
+  expect(screen.getByText("boarding pass")).toBeVisible();
+  expect(screen.queryByText("Where is the gate?")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "复习到期表达 2" })).toBeEnabled();
+  await pickKind(user, "句子");
+  expect(screen.queryByText("boarding pass")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "复习到期表达 1" })).toBeEnabled();
+  await pickKind(user, "全部");
+  expect(screen.getByRole("button", { name: "复习到期表达 3" })).toBeEnabled();
+});
+
+it("retains a failed draft and can locate a successful add hidden by filters", async () => {
+  const saved = { id: 5, text: "Could you check me in, please?", kind: "sentence", meaning: "", example: "",
+    topic: "旅行备用", scenario_id: "", mastered: false, created_at: last_reviewed };
+  useWords.setState({ topics: ["旅行备用"] });
+  collect.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+    useWords.setState({ words: [saved] });
+    return saved;
+  });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  await pickKind(user, "单词与短语");
+  await user.selectOptions(screen.getByRole("combobox", { name: "保存到话题" }), "旅行备用");
+  const input = screen.getByRole("textbox", { name: "添加表达" });
+  await user.type(input, saved.text + "{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("已保留输入");
+  expect(input).toHaveValue(saved.text);
+  await user.click(screen.getByRole("button", { name: "重试" }));
+  await waitFor(() => expect(input).toHaveValue(""));
+  expect(collect).toHaveBeenLastCalledWith(
+    { text: saved.text, kind: "sentence", defer_definition: true, topic: "旅行备用", require_topic: true }, expect.any(Function),
+  );
+  expect(screen.queryByText(saved.text, { exact: true })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "查看收藏" }));
+  expect(screen.getByRole("button", { name: name => name.startsWith(saved.text) })).toHaveFocus();
+  await user.type(input, saved.text + "{Enter}");
+  expect(screen.getByText(/已收藏过/)).toBeVisible();
+  expect(collect).toHaveBeenCalledTimes(2);
+});
+
+it("allows the creation of a topic before any expression is saved", async () => {
+  const createTopic = vi.fn(async (name: string) => {
+    useWords.setState({ topics: [name] });
+    return name;
+  });
+  useWords.setState({ createTopic });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  await user.click(screen.getByRole("button", { name: "新建话题" }));
+  await user.type(screen.getByRole("textbox", { name: "新话题名称" }), "旅行备用{Enter}");
+  const nav = screen.getByRole("navigation", { name: "话题目录" });
+  expect(await within(nav).findByRole("button", { name: "旅行备用，0 条收藏" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("combobox", { name: "保存到话题" })).toHaveValue("旅行备用");
+  expect(collect).not.toHaveBeenCalled();
+});
+
+it.each([
+  [new ApiError("untrusted response", 429), "请求太频繁"],
+  [new DOMException("expired", "TimeoutError"), "保存超时"],
+  [new TypeError("Failed to fetch"), "网络连接失败"],
+  [new ApiError("untrusted response", 422), "内容不符合保存要求"],
+] as const)("shows the reason for a failed collection and retains the draft (%s)", async (failure, message) => {
+  collect.mockImplementationOnce(async (_payload, onFailure: ((error: unknown) => void) | undefined) => {
+    onFailure?.(failure);
+    return undefined;
+  });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  const field = screen.getByRole("textbox", { name: "添加表达" });
+  await user.type(field, "boarding pass{Enter}");
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(message);
+  expect(alert).not.toHaveTextContent("untrusted response");
+  expect(field).toHaveValue("boarding pass");
+});
+
+it("allows a manual meaning to be saved after a failure without replacing an untouched example", async () => {
+  const word = { id: 4, text: "layover", kind: "word", meaning: "", example: "We have a short layover.",
+    topic: "旅行备用", scenario_id: "airport", mastered: false, created_at: last_reviewed };
+  const save = vi.fn().mockRejectedValueOnce(new Error("offline")).mockImplementationOnce(async () => {
+    useWords.setState({ words: [{ ...word, meaning: "转机停留" }] });
+  });
+  useWords.setState({ words: [word], saveDefinition: save });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  await user.click(screen.getByRole("button", { name: /layover/ }));
+  await user.click(screen.getByRole("button", { name: "手动编辑释义和例句" }));
+  const meaning = screen.getByRole("textbox", { name: "释义" });
+  await user.type(meaning, "转机停留");
+  await user.click(screen.getByRole("button", { name: "保存释义和例句" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("已保留输入");
+  expect(meaning).toHaveValue("转机停留");
+  await user.click(screen.getByRole("button", { name: "保存释义和例句" }));
+  expect(await screen.findByText("已保存释义和例句。")).toBeVisible();
+  expect(save).toHaveBeenLastCalledWith(word, { meaning: "转机停留" });
+  expect(screen.getByText("We have a short layover.")).toBeVisible();
 });
 
 it("focuses the vocabulary review area from Home even when no items are due", () => {
@@ -77,7 +194,7 @@ it("teaches a new expression before recall and keeps it pending until its first 
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
   expect(screen.getByRole("button", { name: "复习到期表达 0" })).toBeDisabled();
-  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "熟悉度" })).not.toBeInTheDocument();
   await openFilters(user);
   expect(screen.getByRole("group", { name: "熟悉度" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "学习新收藏 1" }));
@@ -108,7 +225,6 @@ it("uses recall and self-rating for a newly saved sentence without a usable tran
     kind: "sentence", mastered: false, created_at: "" }] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await pickMode(user, "cloze");
   await user.click(screen.getByRole("button", { name: "学习新收藏 1" }));
   expect(screen.getByRole("heading", { name: "OK." })).toBeVisible();
@@ -161,7 +277,6 @@ it("shows the original negotiation context before a translation and during immed
     kind: "sentence", mastered: false, created_at: "", last_reviewed }] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await pickTopic(user, "新话题");
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(screen.getByText("商务谈判")).toBeVisible();
@@ -182,7 +297,6 @@ it.each(["cloze", "flip"] as const)("shows the custom scene in %s and keeps the 
     topic: "个人分类", kind: "sentence", mastered: false, created_at: "", last_reviewed }] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await pickMode(user, mode);
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   const provenance = screen.getByRole("group", { name: "收藏来源" });
@@ -216,10 +330,10 @@ it("uses a topic label for manual entries and leaves unlabeled old entries alone
 });
 
 it.each([
-  ["I've been in sales for three years.", "简洁说明工作年限。", "我做销售已经三年了。", "sentence", "收藏句子 1"],
-  ["I'll have the draft ready by Friday.", "have sth ready by... 表示截止前完成，很自然。", "我最迟会在周五把草稿准备好。", "sentence", "收藏句子 1"],
-  ["I'll have the draft ready by Friday.", "have sth ready by... 表示截止前完成，很自然。", "我最迟会在周五把草稿准备好。", "word", "单词与短语 1"],
-] as const)("uses a full Chinese prompt for %s in place of %s", async (sentence, note, translation, kind, tab) => {
+  ["I've been in sales for three years.", "简洁说明工作年限。", "我做销售已经三年了。", "sentence"],
+  ["I'll have the draft ready by Friday.", "have sth ready by... 表示截止前完成，很自然。", "我最迟会在周五把草稿准备好。", "sentence"],
+  ["I'll have the draft ready by Friday.", "have sth ready by... 表示截止前完成，很自然。", "我最迟会在周五把草稿准备好。", "word"],
+] as const)("uses a full Chinese prompt for %s in place of %s", async (sentence, note, translation, kind) => {
   const word = { id: 1, text: sentence, meaning: note, example: sentence, scenario_id: "", kind, mastered: false,
     created_at: "2026-11-25T10:11:12.000456", last_reviewed };
   useWords.setState({ words: [word] });
@@ -227,7 +341,6 @@ it.each([
   vi.mocked(checkWordTranslation).mockResolvedValue({ verdict: "different", feedback: "请保留原句中的关键信息。" });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: tab }));
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(await screen.findByText(translation)).toBeVisible();
   expect(screen.queryByText(note)).not.toBeInTheDocument();
@@ -251,7 +364,6 @@ it.each(["unavailable", "offline"] as const)("requires a fresh fill-in on every 
   else vi.mocked(prepareWordTranslation).mockResolvedValue({ translation: null });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await openFilters(user);
   expect(within(screen.getByRole("group", { name: "复习方式" })).getByRole("button", { name: modeLabels.translate }))
     .toHaveAttribute("aria-pressed", "true");
@@ -282,7 +394,6 @@ it("uses flip and an ordinary self-rating when translation preparation returns n
   vi.mocked(prepareWordTranslation).mockResolvedValue({ translation: null });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(await screen.findByText(modeLabels.flip)).toBeVisible();
   expect(screen.queryByLabelText("输入英文")).not.toBeInTheDocument();
@@ -386,7 +497,7 @@ it("lets the learner select a saved topic, translate its sentence, and save unce
   ] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 2" }));
+  await pickKind(user, "句子");
   await pickTopic(user, "工作沟通");
   expect(screen.queryByText("Could I have it iced?")).not.toBeInTheDocument();
   expect(within(screen.getByRole("group", { name: "复习方式" })).getByRole("button", { name: modeLabels.translate })).toHaveAttribute("aria-pressed", "true");
@@ -418,7 +529,6 @@ it("masks a content word in a collected sentence even if it ends in a pronoun", 
   useWords.setState({ words: [{ id: 1, text: "I will look into it.", meaning: "我会调查这件事。", example: "I will look into it.", scenario_id: "cafe", kind: "sentence", mastered: false, created_at: "", last_reviewed }] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await user.click(screen.getByRole("button", { name: "收藏句子 1" }));
   await pickMode(user, "cloze");
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(screen.getByText("I will ____ into it.")).toBeVisible();

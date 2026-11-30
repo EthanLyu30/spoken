@@ -624,7 +624,7 @@ export async function retryPendingOwnerWrites(): Promise<number> {
 
 function isOwnerWrite(path: string, init?: RequestInit): boolean {
   if (path.startsWith("/api/scene-cues/")) return init?.method === "PATCH";
-  if (/^\/api\/words\/\d+\/translation$/.test(path)) return false;
+  if (/^\/api\/words\/\d+\/(translation|definition)$/.test(path)) return false;
   return Boolean(init?.method && init.method !== "GET" && /^\/api\/(sessions|practice|words|practice-rewards)(\/|$)/.test(path));
 }
 
@@ -709,6 +709,8 @@ async function requestError(response: Response, path: string, method = "GET"): P
  */
 export async function request<T>(path: string, init?: RequestInit, timeoutMs = DEFAULT_TIMEOUT): Promise<T> {
   const ownerWrite = isOwnerWrite(path, init);
+  const updatesProgress = init?.method && init.method !== "GET" &&
+    /^\/api\/(sessions|practice|words)(\/|$)/.test(path) && !path.endsWith("/definition");
   // Only a guest write can be waiting for a guest→account transition. If a
   // token is already present (e.g. account B), keep that write under B and do
   // not adopt someone else's in-flight registration.
@@ -791,13 +793,13 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
     }
     if (res.status === 204) {
       checkGeneration();
-      if (init?.method && init.method !== "GET" && /^\/api\/(sessions|practice|words)(\/|$)/.test(path)) invalidateProgress();
+      if (updatesProgress) invalidateProgress();
       settlePending?.();
       return undefined as T;
     }
     const data = await res.json() as T;
     checkGeneration();
-    if (init?.method && init.method !== "GET" && /^\/api\/(sessions|practice|words)(\/|$)/.test(path)) invalidateProgress();
+    if (updatesProgress) invalidateProgress();
     settlePending?.();
     return data;
   } catch (error) {
@@ -1520,6 +1522,8 @@ export interface WordCreate extends WordCollectionOrigin {
   meaning?: string;
   example?: string;
   kind?: string;
+  defer_definition?: boolean;
+  require_topic?: boolean;
 }
 
 export interface Word {
@@ -1570,6 +1574,12 @@ export function postWord(payload: WordCreate, signal?: AbortSignal): Promise<Wor
     body: JSON.stringify(payload),
     signal,
   });
+}
+
+export function fillWordDefinition(word: Pick<Word, "id" | "created_at">): Promise<Word> {
+  return request(`/api/words/${word.id}/definition`, {
+    method: "POST", body: JSON.stringify({ created_at: word.created_at }),
+  }, 15_000);
 }
 
 /** Previously rated expressions whose spaced-repetition review is due. */
@@ -1637,8 +1647,28 @@ export function patchWordTopic(id: number, topic: string | null): Promise<Word> 
   return request<Word>(`/api/words/${id}`, { method: "PATCH", body: JSON.stringify({ topic }) });
 }
 
+export type WordDefinitionEdit = Partial<Pick<Word, "meaning" | "example">>;
+
+export function patchWordDefinition(word: Pick<Word, "id" | "created_at">, changes: WordDefinitionEdit): Promise<Word> {
+  return request<Word>(`/api/words/${word.id}`, {
+    method: "PATCH", body: JSON.stringify({ ...changes, created_at: word.created_at }),
+  });
+}
+
 export function patchWordTopicGroup(source: string, target: string | null): Promise<Word[]> {
   return request<Word[]>("/api/words/topics", { method: "PATCH", body: JSON.stringify({ source, target }) });
+}
+
+export function getWordTopics(signal?: AbortSignal): Promise<string[]> {
+  return request("/api/words/topics", { signal, cache: "no-store" }, 12_000);
+}
+
+export function postWordTopic(name: string): Promise<string> {
+  return request("/api/words/topics", { method: "POST", body: JSON.stringify({ name }) });
+}
+
+export function deleteWordTopic(source: string, target: string | null): Promise<Word[]> {
+  return request("/api/words/topics", { method: "DELETE", body: JSON.stringify({ source, target }) });
 }
 
 export interface TranslationGrade {

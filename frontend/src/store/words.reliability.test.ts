@@ -2,7 +2,8 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { Word, WordRetestRound } from "../lib/api";
 import { clearToken, setToken } from "../lib/authToken";
 import { rotateClientId } from "../lib/clientId";
-const api = vi.hoisted(() => ({ getWords: vi.fn(), postWord: vi.fn(), deleteWord: vi.fn(), patchWord: vi.fn(), reviewWord: vi.fn(), rateWordRetest: vi.fn() }));
+const api = vi.hoisted(() => ({ getWords: vi.fn(), postWord: vi.fn(), deleteWord: vi.fn(), patchWord: vi.fn(),
+  patchWordDefinition: vi.fn(), fillWordDefinition: vi.fn(), reviewWord: vi.fn(), rateWordRetest: vi.fn() }));
 vi.mock("../lib/api", () => api);
 import { useWords } from "./words";
 const word: Word = { id: 1, text: "hello", meaning: "你好", example: "", scenario_id: "", kind: "word", mastered: false, created_at: "" };
@@ -16,6 +17,26 @@ const flush = async () => {
     await Promise.resolve();
 };
 beforeEach(() => { clearToken(); localStorage.clear(); rotateClientId(); vi.resetAllMocks(); useWords.getState().reset(); api.deleteWord.mockResolvedValue(undefined); });
+
+it("does not confirm an editor response from an older server which ignores the edited field", async () => {
+  useWords.setState({ words: [word] });
+  api.patchWordDefinition.mockResolvedValue(word);
+  await expect(useWords.getState().saveDefinition(word, { meaning: "新释义" })).rejects.toThrow("could not be confirmed");
+  expect(useWords.getState().words).toEqual([word]);
+});
+
+it("does not reapply the automatic definition after a confirmed manual clear", async () => {
+  const missing = { ...word, meaning: "" };
+  useWords.setState({ words: [missing] });
+  const response = deferred<Word>();
+  api.fillWordDefinition.mockReturnValue(response.promise);
+  const automatic = useWords.getState().define(missing);
+  api.patchWordDefinition.mockResolvedValue({ ...missing, example: "A new example." });
+  await useWords.getState().saveDefinition(missing, { meaning: "", example: "A new example." });
+  response.resolve({ ...missing, meaning: "早先生成的释义", example: "An old example." });
+  await automatic;
+  expect(useWords.getState().words).toEqual([{ ...missing, example: "A new example." }]);
+});
 
 it("cannot rate the replacement of a mounted card with a recycled id", async () => {
   const shown = { ...word, created_at: "2026-11-25T11:45:10.123456" };

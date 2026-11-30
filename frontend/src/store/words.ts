@@ -3,11 +3,16 @@ import { persist, createJSONStorage } from "zustand/middleware";
 import { getAuthGeneration, getToken, tokenCacheIdentity } from "../lib/authToken";
 import { getClientId } from "../lib/clientId";
 import { resilientStorage } from "../lib/resilientStorage";
-import { deleteWord, getWords, patchWord, patchWordTopic, patchWordTopicGroup, postWord, rateWordRetest, reviewWord, type ReviewChoice, type Word, type WordCreate, type WordRetestRound } from "../lib/api";
+import {
+  deleteWord, deleteWordTopic, fillWordDefinition, getWords, getWordTopics, patchWord, patchWordTopic,
+  patchWordDefinition, patchWordTopicGroup, postWord, postWordTopic, rateWordRetest, reviewWord,
+  type ReviewChoice, type Word, type WordCreate, type WordDefinitionEdit, type WordRetestRound,
+} from "../lib/api";
 let tempSeq = -1;
 let ownerGeneration = 0;
 let revision = 0;
 let refreshRevision = 0;
+let topicReadRevision = 0;
 let topicWrites: Promise<unknown> = Promise.resolve();
 interface CollectionIntent {
   desired: boolean;
@@ -15,8 +20,10 @@ interface CollectionIntent {
   payload: WordCreate;
   running: boolean;
   request?: Promise<Word | undefined>;
+  onFailure?: (error: unknown) => void;
 }
 const collections = new Map<string, CollectionIntent>();
+const definitionEdits = new Map<number, Set<keyof WordDefinitionEdit>>();
 const mutations = new Map<string, {
   revision: number;
   pending: number;
@@ -142,19 +149,27 @@ function enqueueTopic<T>(generation: number, action: () => Promise<T>): Promise<
 }
 interface WordsState {
   words: Word[];
+  topics: string[];
+  topicsError: boolean;
+  defining: ReadonlySet<number>;
   confirmedReviewReceipts: ReadonlyMap<string, ReviewReceipt>;
   fetchedOnce: boolean;
   refreshing: boolean;
   error: boolean;
   ensureLoaded: () => void;
   refresh: (signal?: AbortSignal) => Promise<void>;
-  collect: (payload: WordCreate) => Promise<Word | undefined> | undefined;
+  collect: (payload: WordCreate, onFailure?: (error: unknown) => void) => Promise<Word | undefined> | undefined;
+  define: (word: Word) => Promise<void>;
+  saveDefinition: (word: Word, changes: WordDefinitionEdit) => Promise<void>;
   remove: (id: number) => void;
   toggleMaster: (id: number) => void;
   review: (word: Word, remembered: ReviewChoice, intentId: string) => Promise<void>;
   rateRetest: (word: Word, roundId: string, position: number, choice: ReviewChoice) => Promise<WordRetestRound>;
   setTopic: (id: number, topic: string | null) => Promise<void>;
   editTopic: (source: string, target: string | null) => Promise<number>;
+  refreshTopics: (signal?: AbortSignal) => Promise<void>;
+  createTopic: (name: string) => Promise<string>;
+  removeTopic: (source: string, target: string | null) => Promise<number>;
   reset: () => void;
 }
 export const useWords = create<WordsState>()(persist((set, get) => {
@@ -253,7 +268,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       if (generation === ownerGeneration && intent.desired && intent.row.id > 0)
         return intent.row;
     }
-    catch {
+    catch (error) {
       if (generation !== ownerGeneration)
         return;
       // Roll back only the failed operation's still-current intent.
@@ -261,7 +276,8 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         replace(text);
       else if (intent.row.id > 0 && !intent.desired)
         replace(text, intent.row);
-      set({ error: true });
+      if (intent.onFailure) intent.onFailure(error);
+      else set({ error: true });
     }
     finally {
       if (generation === ownerGeneration) {
@@ -271,8 +287,17 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       }
     }
   }
+  function applyTopicChanges(updated: Word[]) {
+    const changed = new Map(updated.map(word => [word.id, word]));
+    for (const word of updated) mutation(word.text, 0);
+    set(s => ({ words: s.words.map(word => {
+      const row = changed.get(word.id);
+      return row && sameWord(word, row) ? { ...word, topic: row.topic } : word;
+    }) }));
+  }
   return {
-    words: [], confirmedReviewReceipts: new Map(), fetchedOnce: false, refreshing: false, error: false,
+    words: [], topics: [], topicsError: false, defining: new Set(),
+    confirmedReviewReceipts: new Map(), fetchedOnce: false, refreshing: false, error: false,
     ensureLoaded: () => {
       if (!get().fetchedOnce && !get().refreshing)
         void get().refresh();
@@ -306,7 +331,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
           set({ refreshing: false, ...(!signal?.aborted ? { error: true } : {}) });
       }
     },
-    collect: payload => {
+    collect: (payload, onFailure) => {
       const text = payload.text.trim();
       if (!text || get().words.some(w => w.text === text))
         return;
@@ -319,10 +344,64 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       }
       const row: Word = { id: tempSeq--, text, meaning: payload.meaning ?? "", example: payload.example ?? "", scenario_id: payload.scenario_id ?? "",
         source: payload.source, topic: payload.topic, kind: payload.kind ?? "word", mastered: false, created_at: new Date().toISOString() };
-      const intent: CollectionIntent = { desired: true, row, payload, running: false };
+      const intent: CollectionIntent = { desired: true, row, payload, running: false, onFailure };
       collections.set(text, intent);
       replace(text, row);
       return intent.request = syncCollection(text, intent, ownerGeneration);
+    },
+    define: async word => {
+      const target = liveWord(word);
+      if (!target || target.id < 1 || (target.meaning && target.example) || get().defining.has(target.id)) return;
+      const generation = ownerGeneration;
+      const edited = new Set<keyof WordDefinitionEdit>();
+      definitionEdits.set(target.id, edited);
+      mutation(target.text, 1);
+      set(s => ({ defining: new Set(s.defining).add(target.id) }));
+      try {
+        const updated = await fillWordDefinition(target);
+        if (generation !== ownerGeneration || !sameWord(target, updated)) return;
+        set(s => ({ words: s.words.map(row => sameWord(target, row) ? {
+          ...row,
+          meaning: target.meaning || edited.has("meaning") ? row.meaning : row.meaning || updated.meaning,
+          example: target.example || edited.has("example") ? row.example : row.example || updated.example,
+        } : row) }));
+      } finally {
+        if (generation === ownerGeneration) {
+          definitionEdits.delete(target.id);
+          mutation(target.text, -1);
+          set(s => {
+            const defining = new Set(s.defining);
+            defining.delete(target.id);
+            return { defining };
+          });
+        }
+      }
+    },
+    saveDefinition: async (word, changes) => {
+      const target = liveWord(word);
+      if (!target || target.id < 1) throw wordChanged();
+      const generation = ownerGeneration;
+      mutation(target.text, 1);
+      try {
+        await enqueue(target.id, generation, async () => {
+          if (!liveWord(target)) throw wordChanged();
+          const updated = await patchWordDefinition(target, changes);
+          if (generation !== ownerGeneration || !sameWord(target, updated)) throw wordChanged();
+          if ((changes.meaning !== undefined && updated.meaning !== changes.meaning.trim()) ||
+              (changes.example !== undefined && updated.example !== changes.example.trim()))
+            throw new Error("Saved definition could not be confirmed");
+          const enriching = definitionEdits.get(target.id);
+          if (changes.meaning !== undefined) enriching?.add("meaning");
+          if (changes.example !== undefined) enriching?.add("example");
+          const saved = {
+            ...(changes.meaning !== undefined ? { meaning: updated.meaning } : {}),
+            ...(changes.example !== undefined ? { example: updated.example } : {}),
+          };
+          set(s => ({ words: s.words.map(row => sameWord(target, row) ? { ...row, ...saved } : row) }));
+        });
+      } finally {
+        if (generation === ownerGeneration) mutation(target.text, -1);
+      }
     },
     remove: id => {
       const row = get().words.find(w => w.id === id);
@@ -393,12 +472,42 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       return enqueueTopic(generation, async () => {
         const updated = await patchWordTopicGroup(source, target);
         if (generation !== ownerGeneration) throw new DOMException("Owner changed", "AbortError");
-        const changed = new Map(updated.map(word => [word.id, word]));
-        for (const word of updated) mutation(word.text, 0);
-        set(s => ({ words: s.words.map(word => {
-          const row = changed.get(word.id);
-          return row && sameWord(word, row) ? { ...word, topic: row.topic } : word;
-        }) }));
+        applyTopicChanges(updated);
+        await Promise.all([get().refreshTopics(), ...(!updated.length ? [get().refresh()] : [])]);
+        return updated.length;
+      });
+    },
+    refreshTopics: async signal => {
+      const generation = ownerGeneration;
+      const request = ++topicReadRevision;
+      const current = () => !signal?.aborted && generation === ownerGeneration && request === topicReadRevision;
+      try {
+        const topics = await getWordTopics(signal);
+        if (current()) set({ topics, topicsError: false });
+      } catch {
+        if (current()) set({ topicsError: true });
+      }
+    },
+    createTopic: name => {
+      const generation = ownerGeneration;
+      return enqueueTopic(generation, async () => {
+        const created = await postWordTopic(name);
+        if (generation !== ownerGeneration) throw new DOMException("Owner changed", "AbortError");
+        topicReadRevision++;
+        set(s => ({ topics: [...new Set([...s.topics, created])] }));
+        void get().refreshTopics();
+        return created;
+      });
+    },
+    removeTopic: (source, target) => {
+      const generation = ownerGeneration;
+      return enqueueTopic(generation, async () => {
+        const updated = await deleteWordTopic(source, target);
+        if (generation !== ownerGeneration) throw new DOMException("Owner changed", "AbortError");
+        topicReadRevision++;
+        set(s => ({ topics: s.topics.filter(name => name !== source) }));
+        applyTopicChanges(updated);
+        void get().refreshTopics();
         if (!updated.length) await get().refresh();
         return updated.length;
       });
@@ -446,11 +555,13 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       ownerGeneration++;
       refreshRevision++;
       collections.clear();
+      definitionEdits.clear();
       mutations.clear();
       queues.clear();
       topicWrites = Promise.resolve();
       mastery.clear();
-      set({ words: [], confirmedReviewReceipts: new Map(), fetchedOnce: false, refreshing: false, error: false });
+      set({ words: [], topics: [], topicsError: false, defining: new Set(), confirmedReviewReceipts: new Map(),
+        fetchedOnce: false, refreshing: false, error: false });
     },
   };
 }, { name: "spoken-words", skipHydration: true, storage: createJSONStorage(() => resilientStorage), partialize: s => ({ words: s.words.filter(w => w.id > 0) }) }));

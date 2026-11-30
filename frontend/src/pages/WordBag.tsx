@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { ArrowLeft, ArrowUpRight, BookOpen, Check, Clock, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
 import { Buddy } from "../components/Buddy";
-import type { Word } from "../lib/api";
+import { ApiError, OwnerTransitionError, type Word, type WordDefinitionEdit } from "../lib/api";
 import { useWords } from "../store/words";
 import { speakText } from "../lib/speech";
 import { getScenario } from "../data/scenarios";
@@ -14,12 +14,43 @@ import { WordReviewDeck, ReviewDue } from "../components/WordReviewDeck";
 import { WordReviewContext } from "../components/WordReviewContext";
 import { WordRetest } from "../components/WordRetest";
 import { WordBagArtwork, WordBagMotionProvider } from "../components/WordBagArtwork";
-import { WordBagFilters } from "../components/WordBagFilters";
+import { WordBagFilters, type WordBagKind } from "../components/WordBagFilters";
+import { WordBagTopics } from "../components/WordBagTopics";
 import "./WordBagStudy.css";
 
 const familiarityLabels = { new: "待学习", familiar: "熟悉", uncertain: "模糊", forgot: "遗忘" };
-const topicOf = (word: Word) => word.topic || getScenario(word.scenario_id)?.titleZh || (word.scenario_id === "custom" ? "自定义场景" : "未分类");
+const unclassified = "未分类";
+const topicOf = (word: Word) => word.topic || getScenario(word.scenario_id)?.titleZh || (word.scenario_id === "custom" ? "自定义场景" : unclassified);
+const kindOf = (word: Word) => word.kind === "sentence" ? "sentence" : "word";
 const dueTime = (word: Word) => reviewDueAt(word.due_at)?.getTime() ?? 0;
+type AddNotice = { status: "saved" | "duplicate"; word: Word } | { status: "error"; reason: string };
+
+function saveErrorReason(error: unknown) {
+  if (error instanceof OwnerTransitionError) return "账号数据正在同步，请稍后再试。";
+  if (error && typeof error === "object" && "name" in error && error.name === "TimeoutError")
+    return "保存超时，请稍后重试。";
+  if (error instanceof TypeError) return "网络连接失败，请检查网络后重试。";
+  if (error instanceof ApiError) {
+    if (error.code === "word_changed") return "这条收藏已更新，请重新打开后再保存。";
+    if (error.code === "word_topic_changed") return "话题已经变更，请重新选择保存位置。";
+    if (error.message === "guest_data_claimed") return "游客记录已迁入账号，请回到对应账号后再试。";
+    if (error.status === 401) return "登录已过期，请先复制原文，再重新登录。";
+    if (error.status === 403) return "当前账号没有保存权限。";
+    if (error.status === 408 || error.status === 504) return "保存超时，请稍后重试。";
+    if (error.status === 429) return "请求太频繁，请稍后重试。";
+    if (error.status === 400 || error.status === 422) return "内容不符合保存要求，请检查后重试。";
+    if (error.status >= 500) return "服务暂时无法保存，请稍后重试。";
+  }
+  return "暂时无法确认保存，请重试。";
+}
+
+function inferKind(text: string): "word" | "sentence" {
+  if (!/\S\s+\S/.test(text)) return "word";
+  const endsWithPunctuation = /[.!?…]["”’')\]]*$/.test(text);
+  const startsWithSubject = /^(?:i|you|we|they|he|she|it)(?:['’][a-z]+)?\s+/i.test(text);
+  const startsWithQuestion = /^(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\s+(?:i|you|we|they|he|she|it|this|that|the)\b/i.test(text);
+  return endsWithPunctuation || startsWithSubject || startsWithQuestion ? "sentence" : "word";
+}
 
 export default function WordBag() {
   return <WordBagMotionProvider><WordBagContent /></WordBagMotionProvider>;
@@ -28,27 +59,38 @@ export default function WordBag() {
 function WordBagContent() {
   const { hash, key: locationKey } = useLocation();
   const words = useWords((s) => s.words);
+  const declaredTopics = useWords(s => s.topics);
   const fetchedOnce = useWords((s) => s.fetchedOnce);
   const error = useWords((s) => s.error);
   const ensureLoaded = useWords((s) => s.ensureLoaded);
   const collect = useWords((s) => s.collect);
+  const define = useWords(s => s.define);
+  const refreshTopics = useWords(s => s.refreshTopics);
   const removeWord = useWords((s) => s.remove);
   const toggleMaster = useWords((s) => s.toggleMaster);
   const reviewWordId = useWords((s) => s.review);
+  const generation = useSyncExternalStore(subscribeAuthGeneration, getAuthGeneration, getAuthGeneration);
 
   const [open, setOpen] = useState<number | null>(null);
   const [deck, setDeck] = useState<{ words: Word[]; mode: ReviewMode; kind: "learn" | "due" | "early" } | null>(null);
   const [retesting, setRetesting] = useState(false);
-  const [tab, setTab] = useState<"word" | "sentence">("word");
+  const [kind, setKind] = useState<WordBagKind>("all");
   const [newWord, setNewWord] = useState("");
+  const [addKind, setAddKind] = useState<"auto" | "word" | "sentence">("auto");
+  const [addTopic, setAddTopic] = useState<string>();
+  const [adding, setAdding] = useState(false);
+  const [addNotice, setAddNotice] = useState<AddNotice>();
+  const inFlight = useRef(false);
   const [topic, setTopic] = useState("");
   const [familiarity, setFamiliarity] = useState("");
   const [preferredMode, setPreferredMode] = useState<ReviewMode | null>(null);
   const [topicNotice, setTopicNotice] = useState("");
+  const [managedTopic, setManagedTopic] = useState("");
   const [, updateClock] = useState(Date.now);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const reviewPlan = useRef<HTMLElement>(null);
   const returnFocus = useRef(false);
+  const jumpTo = useRef<number>();
   const lastRefreshRef = useRef(Date.now());
   const viewingList = !deck && !retesting;
 
@@ -66,6 +108,16 @@ function WordBagContent() {
     ensureLoaded();
   }, [ensureLoaded]);
   useEffect(() => {
+    const controller = new AbortController();
+    void refreshTopics(controller.signal);
+    return () => controller.abort();
+  }, [generation, refreshTopics]);
+  useEffect(() => {
+    if (open === null || jumpTo.current !== open) return;
+    jumpTo.current = undefined;
+    document.getElementById(`wordbag-entry-${open}`)?.focus();
+  }, [open, topic, kind, familiarity]);
+  useEffect(() => {
     const revalidate = () => {
       if (document.visibilityState !== "visible") return;
       updateClock(Date.now());
@@ -73,6 +125,7 @@ function WordBagContent() {
       if (useWords.getState().refreshing) return;
       lastRefreshRef.current = Date.now();
       void useWords.getState().refresh();
+      void useWords.getState().refreshTopics();
     };
     window.addEventListener("focus", revalidate);
     document.addEventListener("visibilitychange", revalidate);
@@ -85,27 +138,96 @@ function WordBagContent() {
   }, []);
   useEffect(() => subscribeAuthGeneration(() => {
     setDeck(null); setRetesting(false); setOpen(null); setTopic(""); setFamiliarity(""); setTopicNotice(""); setPreferredMode(null);
+    setKind("all"); setNewWord(""); setAddKind("auto"); setAddTopic(undefined); setAddNotice(undefined);
+    setAdding(false); inFlight.current = false; jumpTo.current = undefined; setManagedTopic("");
   }), []);
 
-  function addWord() {
-    const text = newWord.trim();
-    if (!text) return;
-    collect({ text, kind: "word", ...(topic && topic !== "未分类" ? { topic } : {}) });
-    setNewWord("");
-    setTab("word");
+  function selectTopic(next: string) {
+    setTopic(next);
+    setAddTopic(undefined);
+    setManagedTopic("");
+    setTopicNotice("");
+    setOpen(null);
   }
 
-  const all = words;
+  const saveTo = addTopic ?? (topic || unclassified);
+  function showAddFailure(error: unknown) {
+    if (error instanceof ApiError && error.code === "word_topic_changed") {
+      void useWords.getState().refresh();
+      void refreshTopics();
+    }
+    setAddNotice({ status: "error", reason: saveErrorReason(error) });
+  }
+
+  async function addWord(event: FormEvent) {
+    event.preventDefault();
+    const text = newWord.trim();
+    if (!text || inFlight.current) return;
+    const existing = useWords.getState().words.find(word => word.id > 0 && word.text === text);
+    if (existing) {
+      setAddNotice({ status: "duplicate", word: existing });
+      return;
+    }
+    inFlight.current = true;
+    setAdding(true);
+    setAddNotice(undefined);
+    const submittingGeneration = getAuthGeneration();
+    let failure: unknown;
+    try {
+      const word = await collect({
+        text, kind: addKind === "auto" ? inferKind(text) : addKind, defer_definition: true,
+        ...(saveTo !== unclassified ? { topic: saveTo, require_topic: true } : {}),
+      }, error => { failure = error; });
+      if (submittingGeneration !== getAuthGeneration()) return;
+      if (!word) {
+        showAddFailure(failure);
+        return;
+      }
+      setNewWord("");
+      setAddKind("auto");
+      setAddNotice({ status: "saved", word });
+      if (!word.meaning || !word.example) void define(word).catch(() => undefined);
+    } catch (error) {
+      if (submittingGeneration === getAuthGeneration()) showAddFailure(error);
+    } finally {
+      if (submittingGeneration === getAuthGeneration()) {
+        inFlight.current = false;
+        setAdding(false);
+      }
+    }
+  }
+
+  function showSavedWord(word: Word) {
+    const current = words.find(row => row.id === word.id && row.created_at === word.created_at && row.text === word.text);
+    if (!current) return;
+    if (topic && topicOf(current) !== topic) selectTopic(topicOf(current));
+    if (kind !== "all" && kindOf(current) !== kind) setKind("all");
+    if (familiarity && familiarityOf(current) !== familiarity) setFamiliarity("");
+    setOpen(current.id);
+    if (open === current.id) document.getElementById(`wordbag-entry-${current.id}`)?.focus();
+    else jumpTo.current = current.id;
+  }
+
+  const all = words.filter(word => word.id > 0);
   const hasCache = all.length > 0;
   const showLoading = !hasCache && !fetchedOnce && !error;
-  const showError = !hasCache && error;
-  const showEmpty = !hasCache && fetchedOnce && !error;
-  // Both individual words and short phrases live in the word tab.
-  const kindOf = (w: Word) => (w.kind === "sentence" ? "sentence" : "word");
-  const wordCount = all.filter((w) => kindOf(w) === "word").length;
-  const sentCount = all.filter((w) => kindOf(w) === "sentence").length;
-  const topics = [...new Set(all.map(topicOf))].sort((a, b) => a.localeCompare(b, "zh-CN"));
-  const active = all.filter(w => kindOf(w) === tab && (!topic || topicOf(w) === topic)
+  const showError = !hasCache && error && addNotice?.status !== "error";
+  const showEmpty = !hasCache && fetchedOnce && !showError;
+  const topicCounts = new Map<string, number>();
+  for (const word of all) {
+    const name = topicOf(word);
+    topicCounts.set(name, (topicCounts.get(name) ?? 0) + 1);
+  }
+  const topics = [...new Set([...declaredTopics, ...topicCounts.keys(), unclassified])]
+    .sort((a, b) => a === unclassified ? 1 : b === unclassified ? -1 : a.localeCompare(b, "zh-CN"));
+  const inferredTopics = new Set(all.filter(word => !word.topic).map(topicOf));
+  const removableTopics = new Set(declaredTopics);
+  for (const word of all) {
+    if (word.topic && word.topic !== unclassified && word.topic !== "全部收藏" && !inferredTopics.has(word.topic))
+      removableTopics.add(word.topic);
+  }
+  const topicWords = all.filter(w => !topic || topicOf(w) === topic);
+  const active = topicWords.filter(w => (kind === "all" || kindOf(w) === kind)
     && (!familiarity || familiarityOf(w) === familiarity));
   const eligible = active.filter(w => w.id > 0 && (!w.mastered || familiarity === "familiar"));
   const newWords = eligible.filter(word => familiarityOf(word) === "new");
@@ -126,15 +248,10 @@ function WordBagContent() {
   }
 
   function closeRetest(focus?: "forgot" | "uncertain") {
-    const generation = getAuthGeneration();
     returnFocus.current = true;
     setRetesting(false);
-    if (focus) { setFamiliarity(focus); setTopic(""); setOpen(null); }
-    void useWords.getState().refresh().then(() => {
-      if (!focus || generation !== getAuthGeneration()) return;
-      const matching = useWords.getState().words.filter(word => familiarityOf(word) === focus);
-      setTab(current => !matching.length || matching.some(word => kindOf(word) === current) ? current : kindOf(matching[0]));
-    });
+    if (focus) { setFamiliarity(focus); selectTopic(""); setKind("all"); }
+    void useWords.getState().refresh();
   }
 
   function closeDeck() {
@@ -160,8 +277,9 @@ function WordBagContent() {
     </div>;
   }
 
-  const artworkScene = topic ? active.find(word => getScenario(word.scenario_id))?.scenario_id : undefined;
-  const scope = [tab === "word" ? "单词与短语" : "收藏句子", topic, familiarityLabels[familiarity as keyof typeof familiarityLabels]].filter(Boolean).join(" · ");
+  const artworkScene = topic ? topicWords.find(word => getScenario(word.scenario_id))?.scenario_id : undefined;
+  const scope = [topic || "全部收藏", kind === "sentence" ? "句子" : kind === "word" ? "单词与短语" : "",
+    familiarityLabels[familiarity as keyof typeof familiarityLabels]].filter(Boolean).join(" · ");
 
   return (
     <div className="min-h-screen pb-24">
@@ -192,58 +310,66 @@ function WordBagContent() {
           <WordBagArtwork scenarioId={artworkScene} />
         </section>
         <div className="wordbag-library">
-          <div className="wordbag-library-tools">
-            <div className="wordbag-tabs">
-              {(["word", "sentence"] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  aria-pressed={tab === k}
-                  onClick={() => {
-                    setTab(k);
-                    setOpen(null);
-                  }}
-                >
-                  {k === "word"
-                    ? `单词与短语 ${wordCount}`
-                    : `收藏句子 ${sentCount}`}
-                </button>
-              ))}
+          <WordBagTopics key={generation} topics={topics} counts={topicCounts} removableTopics={removableTopics} selected={topic}
+            total={all.length} onSelect={selectTopic} onManage={next => {
+              selectTopic(next);
+              setManagedTopic(next);
+            }} />
+          <section className="wordbag-entries" aria-labelledby="wordbag-entries-title">
+            <div className="wordbag-library-tools">
+              <h2 id="wordbag-entries-title">{topic || "全部收藏"} <small>{active.length} 条</small></h2>
+              <WordBagFilters topics={topics} topic={topic} kind={kind} familiarity={familiarity} mode={mode}
+                onTopic={selectTopic} onKind={next => { setKind(next); setOpen(null); }}
+                onFamiliarity={setFamiliarity} onMode={setPreferredMode} />
             </div>
-            <WordBagFilters topics={topics} topic={topic} familiarity={familiarity} mode={mode}
-              onTopic={next => { setTopic(next); setOpen(null); setTopicNotice(""); }}
-              onFamiliarity={setFamiliarity} onMode={setPreferredMode} />
-          </div>
+            <form className="wordbag-composer" onSubmit={addWord}>
+              <div className="wordbag-add">
+                <input
+                  aria-label="添加表达"
+                  value={newWord}
+                  maxLength={600}
+                  readOnly={adding}
+                  onChange={(event) => {
+                    setNewWord(event.target.value);
+                    setAddNotice(undefined);
+                  }}
+                  placeholder="输入想收藏的单词、短语或句子"
+                />
+                <button type="submit" className="ui-button" disabled={adding || !newWord.trim()}>
+                  <Plus aria-hidden="true" />
+                  {adding ? "添加中…" : addNotice?.status === "error" ? "重试" : "添加"}
+                </button>
+              </div>
+              <div className="wordbag-composer-options">
+                <label>保存到 <select aria-label="保存到话题" value={saveTo} disabled={adding}
+                  onChange={event => setAddTopic(event.target.value)}>
+                  {[...new Set([saveTo, ...topics])].map(name => <option key={name} value={name}>{name}</option>)}
+                </select></label>
+                <label>类型 <select aria-label="添加表达类型" value={addKind} disabled={adding}
+                  onChange={event => setAddKind(event.target.value as typeof addKind)}>
+                  <option value="auto">自动</option>
+                  <option value="word">单词与短语</option>
+                  <option value="sentence">句子</option>
+                </select></label>
+              </div>
+              {addNotice?.status === "error" && <p className="wordbag-add-feedback" role="alert">{addNotice.reason} 已保留输入。</p>}
+              {addNotice && addNotice.status !== "error" && <div className="wordbag-add-feedback">
+                <p role="status">{addNotice.status === "duplicate" ? "已收藏过" : "已收藏"} · {addNotice.word.text}</p>
+                <button type="button" className="ui-link" onClick={() => showSavedWord(addNotice.word)}>查看收藏</button>
+              </div>}
+            </form>
             {recallCount > 0 && <p className="wordbag-mode-note">本组有 {recallCount} 条会用翻卡回忆。</p>}
-            {topic && topics.includes(topic) && <TopicGroupEditor key={topic} source={topic} topics={topics}
-              count={all.filter(word => word.id > 0 && topicOf(word) === topic).length} onSaved={(target, count) => {
+            {topic && topics.includes(topic) && <TopicGroupEditor key={`${topic}:${managedTopic}`}
+              source={topic} topics={topics} expanded={managedTopic === topic} removable={removableTopics.has(topic)}
+              count={topicCounts.get(topic) ?? 0} onSaved={(target, count, removed) => {
                 setTopic(current => current === topic ? target ?? "" : current);
-                setTopicNotice(count ? `已更新 ${count} 条表达的话题。` : "已同步当前话题。");
+                setAddTopic(current => current === topic ? target ?? undefined : current);
+                setManagedTopic("");
+                setTopicNotice(removed ? (count ? `已移除话题，${count} 条收藏已移到「${target}」。` : "已移除话题。")
+                  : count ? `已更新 ${count} 条表达的话题。` : "已更新话题。");
               }} />}
             {topicNotice && <p className="wordbag-topic-notice" role="status">{topicNotice}</p>}
             <SceneBookmarks />
-            {tab === "word" && (
-              <div className="wordbag-add">
-                <input
-                  aria-label="添加单词"
-                  value={newWord}
-                  onChange={(e) => setNewWord(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") addWord();
-                  }}
-                  placeholder="添加一个想记的单词…自动补释义和例句"
-                />
-                <button
-                  type="button"
-                  className="ui-button"
-                  disabled={!newWord.trim()}
-                  onClick={addWord}
-                >
-                  <Plus />
-                  添加
-                </button>
-              </div>
-            )}
             {showLoading && (
               <p role="status" className="wordbag-state">
                 正在加载你的收藏…
@@ -265,7 +391,7 @@ function WordBagContent() {
               <section className="wordbag-state">
                 <Buddy mood="happy" size={90} />
                 <h2>还没有收藏</h2>
-                <p>添加第一个单词，或去每日金句收藏喜欢的表达。</p>
+                <p>添加第一个表达，或去每日金句收藏喜欢的表达。</p>
                 <Link to="/daily" className="ui-link">
                   去看看金句
                 </Link>
@@ -274,9 +400,7 @@ function WordBagContent() {
             {hasCache &&
               (active.length === 0 ? (
                 <p className="wordbag-state">
-                  {topic || familiarity ? "这个筛选下还没有收藏。" : tab === "word"
-                    ? "还没有单词，试着加一个吧。"
-                    : "还没有收藏句子，去每日金句找找灵感。"}
+                  {topic && !topicWords.length ? "这个话题还没有收藏。" : "这个筛选下还没有收藏。"}
                 </p>
               ) : (
                 <ul className="space-y-3">
@@ -286,6 +410,8 @@ function WordBagContent() {
                       <li key={w.id} className="card overflow-hidden p-0">
                         <button
                           type="button"
+                          id={`wordbag-entry-${w.id}`}
+                          aria-expanded={isOpen}
                           onClick={() => setOpen(isOpen ? null : w.id)}
                           className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left"
                         >
@@ -302,12 +428,12 @@ function WordBagContent() {
                           >
                             {w.text}
                           </span>
-                          <span className="flex items-center gap-2">
+                          <span className="wordbag-entry-meta">
                             {w.id > 0 && familiarityOf(w) === "new" && <span className="wordbag-new-label">待学习</span>}
                             {w.mastered && (
                               <Check className="h-4 w-4 text-leaf" />
                             )}
-                            <span className="max-w-[9rem] truncate text-sm text-muted">
+                            <span className="wordbag-entry-meaning">
                               {w.meaning}
                             </span>
                           </span>
@@ -326,10 +452,12 @@ function WordBagContent() {
                                 {w.example}
                               </p>
                             )}
+                            {(!w.meaning || !w.example) && <WordDefinitionButton word={w} />}
+                            <WordDefinitionEditor key={`${w.id}:${w.created_at}`} word={w} />
                             <WordReviewContext word={w} showConversation />
                             <ReviewDue word={w} />
                             <WordTopicEditor key={w.id} word={w} topics={topics} onChange={(next) => {
-                              if (topic && next !== topic) setTopic(next);
+                              if (topic && next !== topic) { selectTopic(next); setOpen(w.id); }
                             }} />
                             <div className="mt-3 flex flex-wrap gap-2">
                               <button
@@ -365,11 +493,80 @@ function WordBagContent() {
           {hasCache && <div className="wordbag-scene-link">
             <Link className="ui-link" to="/scenes">去场景里试试 <ArrowUpRight size={15} aria-hidden="true" /></Link>
           </div>}
+          </section>
         </div>
       </main>
       <BottomNav />
     </div>
   );
+}
+
+function WordDefinitionButton({ word }: { word: Word }) {
+  const define = useWords(s => s.define);
+  const pending = useWords(s => s.defining.has(word.id));
+  const [failed, setFailed] = useState(false);
+  return <div className="wordbag-definition">
+    <button type="button" className="ui-link" disabled={pending} onClick={() => {
+      setFailed(false);
+      void define(word).catch(() => setFailed(true));
+    }}>{pending ? "补全中…" : "补全释义和例句"}</button>
+    {failed && <p role="alert">暂时无法补全，可以稍后重试。</p>}
+  </div>;
+}
+
+function WordDefinitionEditor({ word }: { word: Word }) {
+  const save = useWords(s => s.saveDefinition);
+  const [draft, setDraft] = useState<WordDefinitionEdit | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const changes: WordDefinitionEdit = {
+    ...(draft?.meaning !== undefined && draft.meaning.trim() !== word.meaning ? { meaning: draft.meaning } : {}),
+    ...(draft?.example !== undefined && draft.example.trim() !== word.example ? { example: draft.example } : {}),
+  };
+  const changed = Object.keys(changes).length > 0;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!draft || !changed || pending) return;
+    const generation = getAuthGeneration();
+    setPending(true);
+    setError("");
+    try {
+      await save(word, changes);
+      if (generation === getAuthGeneration()) {
+        setDraft(null);
+        setSaved(true);
+      }
+    } catch (failure) {
+      if (generation === getAuthGeneration()) setError(saveErrorReason(failure));
+    } finally {
+      if (generation === getAuthGeneration()) setPending(false);
+    }
+  }
+
+  if (!draft) return <div className="wordbag-definition">
+    <button type="button" className="ui-link" onClick={() => {
+      setDraft({});
+      setSaved(false);
+      setError("");
+    }}>手动编辑释义和例句</button>
+    {saved && <p role="status">已保存释义和例句。</p>}
+  </div>;
+
+  return <form className="wordbag-definition-editor" onSubmit={submit}>
+    <label>释义<textarea rows={2} maxLength={1200} value={draft.meaning ?? word.meaning} disabled={pending}
+      onChange={event => setDraft({ ...draft, meaning: event.target.value })} /></label>
+    <label>例句<textarea rows={2} maxLength={1200} value={draft.example ?? word.example} disabled={pending}
+      onChange={event => setDraft({ ...draft, example: event.target.value })} /></label>
+    {error && <p className="wordbag-add-feedback" role="alert">{error} 已保留输入。</p>}
+    <div>
+      <button type="button" className="ui-link" disabled={pending} onClick={() => setDraft(null)}>取消</button>
+      <button type="submit" className="ui-secondary" disabled={!changed || pending}>
+        {pending ? "保存中…" : "保存释义和例句"}
+      </button>
+    </div>
+  </form>;
 }
 
 function WordTopicEditor({ word, topics, onChange }: { word: Word; topics: string[]; onChange: (topic: string) => void }) {
@@ -397,24 +594,32 @@ function WordTopicEditor({ word, topics, onChange }: { word: Word; topics: strin
   </form>;
 }
 
-function TopicGroupEditor({ source, topics, count, onSaved }: {
-  source: string; topics: string[]; count: number; onSaved: (target: string | null, changed: number) => void;
+function TopicGroupEditor({ source, topics, count, expanded, removable, onSaved }: {
+  source: string;
+  topics: string[];
+  count: number;
+  expanded: boolean;
+  removable: boolean;
+  onSaved: (target: string | null, changed: number, removed: boolean) => void;
 }) {
   const edit = useWords(s => s.editTopic);
+  const remove = useWords(s => s.removeTopic);
   const [name, setName] = useState(source);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [destination, setDestination] = useState("");
   const target = name.trim();
   const merges = target !== source && topics.includes(target);
 
-  async function save(value: string | null) {
+  async function save(value: string | null, removed = false) {
     if (pending) return;
     const generation = getAuthGeneration();
     setPending(true);
     setError(false);
     try {
-      const changed = await edit(source, value);
-      if (generation === getAuthGeneration()) onSaved(value, changed);
+      const changed = await (removed ? remove(source, value) : edit(source, value));
+      if (generation === getAuthGeneration()) onSaved(value, changed, removed);
     } catch {
       if (generation === getAuthGeneration()) setError(true);
     } finally {
@@ -422,9 +627,9 @@ function TopicGroupEditor({ source, topics, count, onSaved }: {
     }
   }
 
-  return <details className="wordbag-group-editor">
+  return <details className="wordbag-group-editor" open={expanded || undefined}>
     <summary>编辑整组话题 · {count} 条表达</summary>
-    <form className="wordbag-topic-editor" onSubmit={event => {
+    {!removing ? <form className="wordbag-topic-editor" onSubmit={event => {
       event.preventDefault();
       if (target && target !== source) void save(target);
     }}>
@@ -433,8 +638,26 @@ function TopicGroupEditor({ source, topics, count, onSaved }: {
       <datalist id="wordbag-group-targets">{topics.filter(topic => topic !== source).map(topic => <option key={topic} value={topic} />)}</datalist>
       <button type="submit" className="ui-secondary" disabled={pending || !target || target === source}>{merges ? "合并到已有话题" : "重命名整组"}</button>
       <button type="button" className="ui-link" disabled={pending} onClick={() => void save(null)}>恢复按原场景归组</button>
-      <small>整组操作包含单词、短语和句子。</small>
-      {error && <p role="alert">话题更新失败，请重试。</p>}
-    </form>
+      {removable && <button type="button" className="ui-link" disabled={pending} onClick={() => {
+        setError(false);
+        setRemoving(true);
+      }}>移除话题</button>}
+    </form> : <form className="wordbag-topic-editor" onSubmit={event => {
+      event.preventDefault();
+      if (!count || destination) void save(destination || null, true);
+    }}>
+      {count > 0 && <>
+        <small>选择这 {count} 条收藏要移到的话题。</small>
+        <label>移到话题 <select value={destination} disabled={pending} onChange={event => setDestination(event.target.value)}>
+          <option value="">选择话题</option>
+          {topics.filter(topic => topic !== source).map(topic => <option key={topic}>{topic}</option>)}
+        </select></label>
+      </>}
+      <button type="button" className="ui-link" disabled={pending} onClick={() => setRemoving(false)}>取消</button>
+      <button type="submit" className="ui-secondary" disabled={pending || (count > 0 && !destination)}>
+        {count ? "移动收藏并移除话题" : "确认移除空话题"}
+      </button>
+    </form>}
+    {error && <p className="wordbag-add-feedback" role="alert">话题更新失败，请重试。</p>}
   </details>;
 }

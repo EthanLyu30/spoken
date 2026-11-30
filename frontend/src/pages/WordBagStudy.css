@@ -63,11 +63,114 @@
 .wordbag-art-motion:hover { background: #fff; }
 @keyframes wordbag-image-in { from { opacity: .65; } to { opacity: 1; } }
 @keyframes wordbag-art-drift { from { scale: 1.01; } to { scale: 1.06; } }
-.wordbag-library { border-top: 1px solid var(--border); padding-top: 15px; }
+.wordbag-library {
+  display: grid;
+  grid-template-columns: clamp(174px, 20vw, 252px) minmax(0, 1fr);
+  align-items: start;
+  column-gap: clamp(22px, 3.2vw, 44px);
+  border-top: 1px solid var(--border);
+  padding-top: clamp(16px, 2.1vw, 30px);
+}
+.wordbag-entries { min-width: 0; }
+.wordbag-topics {
+  min-width: 0;
+  padding-inline-end: clamp(14px, 2vw, 25px);
+  border-inline-end: 1px solid var(--border);
+}
+.wordbag-topics-heading, .wordbag-new-topic-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wordbag-topics-heading { margin-bottom: 10px; }
+.wordbag-topics-heading h2 { font-size: 1.2rem; font-weight: 800; }
+.wordbag-topics-heading .ui-link { display: inline-flex; align-items: center; min-height: 44px; gap: 4px; font-size: .8125rem; }
+.wordbag-topics ul { display: grid; gap: 3px; }
+.wordbag-topics li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 9px;
+}
+.wordbag-topics li[data-selected="true"] { background: #fbece1; }
+.wordbag-topics li[data-selected="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 6px auto 6px 0;
+  width: 3px;
+  background: var(--coral-deep);
+  border-radius: 6px;
+  pointer-events: none;
+}
+.wordbag-topic-choice {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  min-height: 45px;
+  padding: 7px 12px;
+  text-align: start;
+  font-size: .9375rem;
+  overflow-wrap: anywhere;
+}
+.wordbag-topic-choice[aria-pressed="true"] { font-weight: 750; }
+.wordbag-topic-choice small { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.wordbag-topic-manage { display: grid; place-items: center; min-width: 44px; min-height: 44px; color: var(--muted); }
+.wordbag-topic-manage:hover, .wordbag-topic-choice:hover { color: var(--coral-deep); }
+.wordbag-new-topic { display: grid; gap: 8px; padding-block: 0 12px; margin-bottom: 8px; border-bottom: 1px solid var(--border); }
+.wordbag-new-topic input {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding-inline: 10px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.wordbag-new-topic-actions { justify-content: end; }
+.wordbag-new-topic-actions button, .wordbag-topics-retry { min-height: 44px; font-size: .8125rem; }
+.wordbag-new-topic [role="alert"] { font-size: .8125rem; color: var(--coral-deep); }
 .wordbag-scene-link { padding-block: 12px; }
 .wordbag-scene-link .ui-link { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; }
-.wordbag-library-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-bottom: 12px; }
-.wordbag-library-tools .wordbag-tabs { margin-bottom: 0; }
+.wordbag-library-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-bottom: 15px; }
+.wordbag-library-tools h2 { font-size: clamp(1.25rem, 2.6vw, 1.85rem); font-weight: 800; overflow-wrap: anywhere; }
+.wordbag-library-tools h2 small { margin-inline-start: 6px; color: var(--muted); font-size: .8rem; font-weight: 500; white-space: nowrap; }
+.wordbag-composer { margin-bottom: 15px; }
+.wordbag-composer .wordbag-add { margin-bottom: 2px; gap: 5px; }
+.wordbag-composer .wordbag-add input { min-height: 44px; font-size: 1rem; }
+.wordbag-composer .wordbag-add .ui-button { min-height: 44px; flex: none; font-size: .875rem; }
+.wordbag-composer .wordbag-add:focus-within { border-color: var(--coral-deep); }
+.wordbag-composer-options { display: flex; flex-wrap: wrap; gap: 2px 16px; padding: 0 3px; color: var(--muted); font-size: .8125rem; }
+.wordbag-composer-options label { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.wordbag-composer-options select {
+  min-width: 0;
+  max-width: min(52vw, 240px);
+  min-height: 44px;
+  color: var(--ink);
+  background: transparent;
+  padding: 0 3px;
+}
+.wordbag-add-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; padding: 2px 3px; font-size: .8125rem; color: var(--leaf-deep); overflow-wrap: anywhere; }
+.wordbag-add-feedback[role="alert"] { color: var(--coral-deep); }
+.wordbag-add-feedback button { min-height: 44px; }
+.wordbag-entry-meta { display: flex; align-items: center; justify-content: end; gap: 8px; min-width: 0; }
+.wordbag-entry-meta svg { flex: none; }
+.wordbag-entry-meaning { color: var(--muted); font-size: .875rem; max-width: clamp(7rem, 18vw, 17rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wordbag-entries li > button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.wordbag-definition { margin-top: 5px; color: var(--muted); font-size: .8125rem; }
+.wordbag-definition button { min-height: 40px; }
+.wordbag-definition-editor { display: grid; gap: 9px; max-width: 520px; margin-block: 8px 13px; }
+.wordbag-definition-editor label { display: grid; gap: 4px; font-size: .8125rem; color: var(--muted); }
+.wordbag-definition-editor textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  resize: vertical;
+}
+.wordbag-definition-editor > div { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.wordbag-definition-editor button { min-height: 44px; }
 .wordbag-filters { display: contents; }
 .wordbag-filter-trigger, .wordbag-choice-strip button {
   display: inline-flex;
@@ -92,7 +195,7 @@
 .wordbag-filter-search input { min-height: 38px; width: min(100%, 260px); padding: 5px 9px; border: 1px solid var(--border); background: var(--surface); border-radius: 8px; }
 .wordbag-mode-note { font-size: .8125rem; color: var(--muted); margin-bottom: 10px; }
 .wordbag-new-label { color: var(--coral-deep); white-space: nowrap; font-size: .72rem; font-weight: 700; }
-.wordbag-topic-editor input,
+.wordbag-topic-editor input, .wordbag-topic-editor select,
 .wordbag-review-output input {
   min-height: 38px;
   max-width: 100%;
@@ -248,6 +351,16 @@
 .wordbag-retest-options .wordbag-round-size { color: var(--ink); font-weight: 750; }
 
 @media (max-width: 680px) {
+  .wordbag-library { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .wordbag-topics { padding-inline-end: 0; border-inline-end: 0; border-block-end: 1px solid var(--border); padding-bottom: 8px; }
+  .wordbag-topics-heading { margin-bottom: 4px; }
+  .wordbag-topics ul { display: flex; overflow-x: auto; padding-block: 3px; }
+  .wordbag-topics li { flex: 0 0 auto; max-width: 80%; }
+  .wordbag-topic-choice { min-height: 44px; }
+  .wordbag-topics li[data-selected="true"]::before { inset: auto 9px 0; width: auto; height: 2px; }
+  .wordbag-entries ul.space-y-3 > li > button { align-items: start; flex-direction: column; gap: 6px; }
+  .wordbag-entry-meta { flex-wrap: wrap; justify-content: start; }
+  .wordbag-entry-meaning { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   .wordbag-hero { grid-template-columns: minmax(0, 1fr); border-radius: 18px; }
   .wordbag-hero .wordbag-artwork { grid-row: 1; min-height: 168px; }
   .wordbag-hero .wordbag-art-image:not(.wordbag-art-atlas) { background-size: auto 100%; }
