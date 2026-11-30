@@ -35,6 +35,7 @@ from app.models.session import PracticeSession
 from app.models.user import User
 from app.models.word import WordEntry
 from app.services.product_feedback import export_account_feedback
+from app.services.words import list_topics
 
 EXPORT_VERSION = 1
 
@@ -48,12 +49,14 @@ def build_account_export(db: Session, user: User) -> dict:
     if user.id is None:
         raise ValueError("build_account_export requires a persisted user")
     owner = f"u:{user.id}"
+    topics = list_topics(db, owner)
     return {
         "version": EXPORT_VERSION,
         "profile": _profile(user),
         "sessions": _sessions(db, owner),
         "practice": _practice(db, owner),
         "words": _words(db, owner),
+        **({"word_topics": topics} if topics else {}),
         "practice_rewards": [dict(row) for row in db.execute(select(RewardEntry.reward_key, RewardEntry.coins)
                              .where(RewardEntry.client_id == owner).order_by(RewardEntry.reward_key)).mappings()],
         "scene_cues": [

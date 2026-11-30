@@ -51,6 +51,148 @@ def test_add_auto_defines_when_missing():
         app.dependency_overrides.clear()
 
 
+def test_manual_collection_is_saved_before_definition_and_definition_is_retryable(monkeypatch):
+    owner = {"X-Client-Id": uuid4().hex}
+    calls = []
+
+    async def define(text, _client):
+        calls.append(text)
+        return "", ""
+
+    monkeypatch.setattr(words, "define_word", define)
+    result = client.post("/api/words", headers=owner, json={
+        "text": "Could you check me in, please?", "kind": "sentence", "defer_definition": True,
+    })
+    assert result.status_code == 201
+    saved = result.json()
+    assert saved["meaning"] == "" and not calls
+    definition = f"/api/words/{saved['id']}/definition"
+    identity = {"created_at": saved["created_at"]}
+    assert client.post(definition, json=identity).status_code == 404
+    assert client.post(definition, headers=owner, json=identity).status_code == 503
+    assert client.get("/api/words", headers=owner).json() == [saved]
+
+    async def ready(_text, _client):
+        return "请问可以帮我办理值机吗？", "Could you check me in for my flight?"
+
+    monkeypatch.setattr(words, "define_word", ready)
+    result = client.post(definition, headers=owner, json=identity)
+    assert result.status_code == 200
+    assert result.json() == {
+        **saved, "meaning": "请问可以帮我办理值机吗？", "example": "Could you check me in for my flight?",
+    }
+
+
+def test_manual_definition_edit_keeps_the_word_identity_source_and_review_schedule():
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "layover", "meaning": "", "example": "We have a short layover.",
+        "scenario_id": "airport", "topic": "旅行", "previous_partner_message": "Is this a direct flight?",
+        "defer_definition": True,
+    }).json()
+    path = f"/api/words/{saved['id']}"
+    reviewed = client.post(path + "/review", headers=owner, json={
+        "remembered": True, "created_at": saved["created_at"],
+    }).json()
+    edit = {"created_at": saved["created_at"], "meaning": " 转机停留 "}
+    assert client.patch(path, json=edit).status_code == 404
+    assert client.patch(path, headers=owner, json={"meaning": "缺少收藏身份"}).status_code == 422
+    assert client.patch(path, headers=owner, json={
+        **edit, "created_at": "2020-01-01T00:00:00",
+    }).status_code == 409
+    changed = client.patch(path, headers=owner, json=edit)
+    assert changed.status_code == 200
+    assert changed.json() == {**reviewed, "meaning": "转机停留"}
+    assert client.get("/api/words", headers=owner).json() == [changed.json()]
+
+
+def test_automatic_definition_respects_meaning_cleared_during_its_request(monkeypatch):
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "layover", "meaning": "旧释义", "defer_definition": True,
+    }).json()
+
+    async def define(_text, _client):
+        with SessionLocal() as editor:
+            entry = words.get_word(editor, owner["X-Client-Id"], saved["id"])
+            words.update_word(editor, entry, {"meaning": "", "created_at": saved["created_at"]})
+        return "自动释义", "We have a short layover."
+
+    monkeypatch.setattr(words, "define_word", define)
+    result = client.post(f"/api/words/{saved['id']}/definition", headers=owner, json={"created_at": saved["created_at"]})
+    assert result.status_code == 200
+    assert result.json() == {**saved, "meaning": "", "example": "We have a short layover."}
+
+
+def test_custom_topic_lifecycle_keeps_collection_ids_and_review_data():
+    owner = {"X-Client-Id": uuid4().hex}
+    other = {"X-Client-Id": uuid4().hex}
+    path = "/api/words/topics"
+    for name in ("旅行备用", "出差"):
+        assert client.post(path, headers=owner, json={"name": name}).is_success
+    assert client.post(path, headers=owner, json={"name": " 旅行备用 "}).is_success
+    assert set(client.get(path, headers=owner).json()) == {"旅行备用", "出差"}
+    assert client.get(path, headers=other).json() == []
+
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "Where is the gate?", "kind": "sentence", "meaning": "登机口在哪里？",
+        "example": "Where is the gate?", "scenario_id": "airport", "topic": "旅行备用",
+        "previous_partner_message": "You're checked in.",
+    }).json()
+    reviewed = client.post(f"/api/words/{saved['id']}/review", headers=owner, json={
+        "remembered": True, "created_at": saved["created_at"],
+    }).json()
+    rename = {"source": "旅行备用", "target": "机场常用"}
+    assert client.patch(path, headers=owner, json=rename).is_success
+    assert set(client.get(path, headers=owner).json()) == {"机场常用", "出差"}
+    assert client.request("DELETE", path, headers=owner, json={
+        "source": "机场常用", "target": None,
+    }).status_code == 409
+    moved = client.request("DELETE", path, headers=owner, json={
+        "source": "机场常用", "target": "未分类",
+    })
+    assert moved.is_success
+    assert client.get(path, headers=owner).json() == ["出差"]
+    assert client.get("/api/words", headers=owner).json() == [{**reviewed, "topic": "未分类"}]
+
+
+def test_register_claims_empty_topics_alongside_existing_collections():
+    guest = {"X-Client-Id": uuid4().hex}
+    assert client.post("/api/words/topics", headers=guest, json={"name": "Travel"}).is_success
+    created = client.post("/api/words", headers=guest, json={
+        "text": "At the airport", "topic": "Existing", "meaning": "在机场", "example": "We're at the airport.",
+    }).json()
+    registered = client.post("/api/auth/register", headers=guest, json={
+        "email": f"{uuid4().hex}@example.test", "password": "topic-claim-example",
+    })
+    assert registered.status_code == 201
+    account = {"Authorization": f"Bearer {registered.json()['token']}"}
+    assert client.get("/api/words/topics", headers=account).json() == ["Travel"]
+    assert client.get("/api/words", headers=account).json() == [created]
+    assert client.get("/api/words/topics", headers=guest).json() == []
+
+
+def test_move_and_remove_legacy_topic_prevents_a_stale_save_from_reviving_it():
+    owner = {"X-Client-Id": uuid4().hex}
+    body = {"text": "take off", "kind": "phrase", "topic": "旧自定义话题", "defer_definition": True}
+    saved = client.post("/api/words", headers=owner, json=body).json()
+    assert client.get("/api/words/topics", headers=owner).json() == []
+    assert client.patch(f"/api/words/{saved['id']}", headers=owner, json={"topic": " 全部收藏 "}).status_code == 422
+    assert client.patch("/api/words/topics", headers=owner, json={
+        "source": "旧自定义话题", "target": "全部收藏",
+    }).status_code == 422
+    assert client.request("DELETE", "/api/words/topics", headers=owner, json={
+        "source": "旧自定义话题", "target": "未分类",
+    }).json() == [{**saved, "topic": "未分类"}]
+
+    stale = client.post("/api/words", headers=owner, json={
+        **body, "text": "land safely", "require_topic": True,
+    })
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "word_topic_changed"
+    assert client.get("/api/words", headers=owner).json() == [{**saved, "topic": "未分类"}]
+
+
 def test_patch_missing_404():
     assert client.patch("/api/words/999999", json={"mastered": True}).status_code == 404
 

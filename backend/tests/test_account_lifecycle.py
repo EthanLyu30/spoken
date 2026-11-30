@@ -24,6 +24,8 @@ def test_export_and_delete_account_progress():
         word = {"text": "export-only", "meaning": "fixture", "example": "A fixture."}
         assert client.post("/api/words", headers=headers, json=word).status_code == 201
         assert client.post("/api/words", headers=guest, json=word).status_code == 201
+        assert client.post("/api/words/topics", headers=headers, json={"name": "Export only"}).status_code == 201
+        assert client.post("/api/words/topics", headers=guest, json={"name": "Guest only"}).status_code == 201
         assert client.post("/api/practice", headers=headers, json={
             "kind": "interview", "title": "Export practice", "score": 4,
         }).status_code == 201
@@ -32,16 +34,20 @@ def test_export_and_delete_account_progress():
         assert response.headers["cache-control"] == "no-store"
         assert response.json()["profile"]["email"] == credentials["email"]
         assert [word["text"] for word in response.json()["words"]] == ["export-only"]
+        assert response.json()["word_topics"] == ["Export only"]
         assert response.json()["practice"][0]["title"] == "Export practice"
         assert client.get("/api/auth/me/export", headers=other).json()["words"] == []
+        assert client.get("/api/words/topics", headers=other).json() == []
         assert client.request("DELETE", "/api/auth/me", headers=headers, json={"password": "wrong"}).status_code == 403
         assert client.request("DELETE", "/api/auth/me", headers=headers, json={"password": credentials["password"]}).status_code == 204
         assert client.post("/api/words", headers=headers, json=word).status_code == 401
         assert len(client.get("/api/words", headers=guest).json()) == 1
+        assert client.get("/api/words/topics", headers=guest).json() == ["Guest only"]
         assert client.post("/api/auth/login", json=credentials).status_code == 401
         replacement = client.post("/api/auth/register", json=credentials).json()
         fresh = {"Authorization": f"Bearer {replacement['token']}"}
         assert client.get("/api/auth/me/export", headers=fresh).json()["practice"] == []
+        assert client.get("/api/words/topics", headers=fresh).json() == []
         assert client.get("/api/auth/me/export", headers=headers).status_code == 401
 
 

@@ -2,12 +2,21 @@
 
 from datetime import datetime
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from app.data.scenarios import get_scenario
 from app.schemas.session import SessionScene
+
+
+def _assignable_topic(value: str) -> str:
+    if value.strip() == "全部收藏":
+        raise ValueError("全部收藏是固定入口，请选择另一个话题名称。")
+    return value
+
+
+TopicAssignment = Annotated[str, Field(max_length=48), AfterValidator(_assignable_topic)]
 
 
 class WordSource(BaseModel):
@@ -22,10 +31,12 @@ class WordCreate(BaseModel):
     meaning: str = ""
     example: str = ""
     kind: str = "word"  # word | phrase | sentence
-    topic: str | None = Field(default=None, max_length=48)
+    topic: TopicAssignment | None = None
     source: WordSource | None = None
     custom_scene: SessionScene | None = None
     previous_partner_message: str = Field(default="", max_length=800)
+    defer_definition: bool = False
+    require_topic: bool = False
 
     @model_validator(mode="after")
     def keep_source_snapshot(self):
@@ -52,12 +63,25 @@ class WordCreate(BaseModel):
 
 class WordUpdate(BaseModel):
     mastered: bool | None = None
-    topic: str | None = Field(default=None, max_length=48)
+    topic: TopicAssignment | None = None
+    meaning: str | None = Field(default=None, max_length=1200)
+    example: str | None = Field(default=None, max_length=1200)
+    created_at: str | None = Field(default=None, min_length=1, max_length=40)
+
+    @model_validator(mode="after")
+    def require_definition_identity(self):
+        if {"meaning", "example"} & self.model_fields_set and self.created_at is None:
+            raise ValueError("Editing a definition requires the collection creation time")
+        return self
 
 
 class WordTopicChange(BaseModel):
     source: str = Field(min_length=1, max_length=48)
-    target: str | None = Field(max_length=48)
+    target: TopicAssignment | None
+
+
+class WordTopicCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
 
 
 class WordTranslation(BaseModel):

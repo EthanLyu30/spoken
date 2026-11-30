@@ -34,3 +34,11 @@ class WordEntry(Base):
     box: Mapped[int] = mapped_column(Integer, default=0)
     due_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
     last_reviewed: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WordTopic(Base):
+    """A user-created group, including groups with no saved expressions yet."""
+    __tablename__ = "word_topics"
+
+    client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(48), primary_key=True)

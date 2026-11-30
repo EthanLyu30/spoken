@@ -1,5 +1,6 @@
 """Word-bag endpoints: save, organize, review and check collected words."""
 
+from asyncio import wait_for
 from json import JSONDecodeError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import ValidationError
@@ -9,7 +10,7 @@ from app.api.chat import get_client
 from app.core.deps import authenticated_user, get_client_id, get_optional_client_id, get_timezone
 from app.db import get_db
 from app.schemas.word import (
-    Word, WordCreate, WordReview, WordTopicChange, WordTranslation, WordTranslationGrade,
+    Word, WordCreate, WordReview, WordTopicChange, WordTopicCreate, WordTranslation, WordTranslationGrade,
     WordTranslationPrompt, WordTranslationPromptRequest, WordUpdate,
 )
 from app.schemas.word_retest import RetestRating, RetestRound, RetestState, StartRetest
@@ -43,7 +44,7 @@ async def add_word(
     if existing is not None:
         meaning = meaning or existing.meaning
         example = example or existing.example
-    elif not meaning or not example:
+    elif not payload.defer_definition and (not meaning or not example):
         m, e = await repo.define_word(text, client)
         meaning = meaning or m
         example = example or e
@@ -52,10 +53,12 @@ async def add_word(
     try:
         entry = repo.create_word(
             db, client_id, text, payload.scenario_id, meaning, example, payload.kind, timezone,
-            claim_aware=claim_aware, topic=payload.topic, source=payload.source,
+            claim_aware=claim_aware, topic=payload.topic, source=payload.source, require_topic=payload.require_topic,
         )
     except GuestAlreadyClaimed as exc:
         raise HTTPException(status_code=409, detail="guest_data_claimed") from exc
+    except repo.WordTopicChanged as exc:
+        raise HTTPException(status_code=409, detail={"code": "word_topic_changed", "message": str(exc)}) from exc
     return Word.model_validate(entry)
 
 
@@ -104,6 +107,59 @@ def update_topic_group(payload: WordTopicChange, response: Response, db: Session
     if not payload.source.strip():
         raise HTTPException(422, "请选择一个话题。")
     return repo.change_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+
+
+@router.get("/words/topics", response_model=list[str])
+def list_topics(response: Response, db: Session = Depends(get_db), owner: str = Depends(get_client_id)) -> list[str]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return repo.list_topics(db, owner)
+
+
+@router.post("/words/topics", response_model=str, status_code=201)
+def create_topic(payload: WordTopicCreate, db: Session = Depends(get_db), owner: str = Depends(get_client_id)) -> str:
+    name = payload.name.strip()
+    if not name or name in {"全部收藏", "未分类"}:
+        raise HTTPException(status_code=422, detail="请填写一个自定义话题名称。")
+    return repo.create_topic(db, owner, name)
+
+
+@router.delete("/words/topics", response_model=list[Word])
+def remove_topic(payload: WordTopicChange, db: Session = Depends(get_db),
+                 owner: str = Depends(get_client_id)) -> list[Word]:
+    try:
+        return repo.remove_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/words/{word_id}/definition", response_model=Word)
+async def define_saved_word(word_id: int, payload: WordTranslationPromptRequest, request: Request,
+                            db: Session = Depends(get_db), owner: str = Depends(get_optional_client_id),
+                            client: DeepSeekClient = Depends(get_client)) -> Word:
+    if not owner:
+        raise HTTPException(status_code=400, detail="A device identifier or login is required")
+    entry = repo.get_word(db, owner, word_id, created_at=payload.created_at)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Word not found")
+    missing_meaning, missing_example = not entry.meaning, not entry.example
+    if not missing_meaning and not missing_example:
+        return Word.model_validate(entry)
+    text = entry.text
+    db.rollback()
+    try:
+        meaning, example = await wait_for(repo.define_word(text, client), timeout=12)
+    except TimeoutError:
+        meaning, example = "", ""
+    meaning = meaning if missing_meaning else ""
+    example = example if missing_example else ""
+    if not meaning and not example:
+        raise HTTPException(status_code=503, detail="暂时无法补全释义和例句。")
+    if owner.startswith("u:"):
+        authenticated_user(db, request.headers.get("authorization"), lock_progress=True)
+    try:
+        return Word.model_validate(repo.save_definition(db, owner, word_id, payload.created_at, meaning, example))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Word not found") from exc
 
 
 @router.post("/words/{word_id}/translation", response_model=WordTranslationGrade)
@@ -181,6 +237,8 @@ def update_word(
         raise HTTPException(status_code=404, detail="Word not found")
     try:
         return Word.model_validate(repo.update_word(db, entry, payload.model_dump(exclude_unset=True)))
+    except repo.WordChanged as exc:
+        raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
 
