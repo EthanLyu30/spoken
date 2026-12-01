@@ -11,21 +11,27 @@ export function PipFeedbackBubble() {
   const [remaining, setRemaining] = useState<number | null>(null);
   const [status, setStatus] = useState("");
   useEffect(() => {
-    const controller = new AbortController();
-    let loading = false;
+    let request: AbortController | undefined;
     const refresh = () => {
-      if (loading) return;
-      loading = true;
+      if (document.visibilityState === "hidden") {
+        request?.abort();
+        request = undefined;
+        return;
+      }
+      if (request) return;
+      const controller = new AbortController();
+      request = controller;
       void getFeedbackPool(controller.signal).then(pool => {
         if (controller.signal.aborted) return;
         setRemaining(pool.remaining);
         setStatus(pool.status);
-      }).catch(() => { if (!controller.signal.aborted) setStatus(""); }).finally(() => { loading = false; });
+      }).catch(() => { if (!controller.signal.aborted) setStatus(""); }).finally(() => {
+        if (request === controller) request = undefined;
+      });
     };
     refresh();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 30_000);
-    window.addEventListener("focus", refresh);
-    return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener("focus", refresh); };
+    document.addEventListener("visibilitychange", refresh);
+    return () => { request?.abort(); document.removeEventListener("visibilitychange", refresh); };
   }, []);
   return <Link to="/feedback?from=home" className="home-feedback-bubble">
     <Mail size={15} aria-hidden="true" />

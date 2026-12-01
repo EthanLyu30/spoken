@@ -51,6 +51,9 @@ export interface AdminSampleCoverage {
 export interface AdminOverview {
   coverage?: AdminSampleCoverage;
   asr_replays?: AdminAsrReplays;
+  feedback_pool?: { count: number; errors: number; timeouts: number };
+  database?: { acquire_p95_ms: number | null; acquire_samples: number; query_p95_ms: number | null;
+    query_samples: number; pool_timeouts: number };
   visitors?: AdminVisitors;
   experience?: AdminExperience;
   pricing?: AdminPricing;

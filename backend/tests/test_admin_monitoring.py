@@ -1,5 +1,6 @@
 """Visitor identity, honest reference pricing and idle retention regressions."""
 import asyncio
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -108,6 +109,83 @@ def test_test_traffic_filter_matches_cards_and_drilldown(client):
         with SessionLocal() as db:
             db.execute(delete(TelemetryRecord).where(TelemetryRecord.release == release))
             db.commit()
+
+
+def test_feedback_pool_reads_do_not_change_business_metrics_but_remain_inspectable(client):
+    from app.models.telemetry import TelemetryRecord
+
+    owner = account(client, admin=True)
+    release = uuid.uuid4().hex
+    business = "POST /api/product-feedback"
+    background = "GET /api/product-feedback/pilot"
+    now = utcnow()
+    records = [
+        (business, "ok", 80, None),
+        (background, "ok", 500, None),
+        (background, "error", 600, None),
+        (background, "timeout", 700, None),
+        (background, "error", 800, "smoke"),
+    ]
+    with SessionLocal.begin() as db:
+        db.add_all([TelemetryRecord(trace_id=uuid.uuid4().hex, started_at=now, release=release,
+            source="server", operation=operation, outcome=outcome, duration_ms=duration, test_run_id=run_id)
+            for operation, outcome, duration, run_id in records])
+
+    try:
+        scope = {"release": release, "traffic": "unmarked"}
+        data = client.get("/api/admin/overview", headers=owner, params=scope).json()
+        assert (data["count"], data["success_rate"], data["latency"]["p95"]) == (1, 1, 80)
+        assert data["errors"] == data["timeouts"] == 0
+        assert data["operations"] == [business]
+        assert background in data["facets"]["operations"]
+        assert data["feedback_pool"] == {"count": 3, "errors": 1, "timeouts": 1}
+
+        rows = client.get("/api/admin/traces", headers=owner, params=scope).json()
+        assert [row["operation"] for row in rows["items"]] == [business]
+        scoped = scope | {"operation": background}
+        failed = client.get("/api/admin/traces", headers=owner, params=scoped | {"outcome": "error"}).json()
+        assert failed["total"] == 1
+        detail = client.get(f"/api/admin/traces/{failed['items'][0]['trace_id']}", headers=owner).json()
+        assert (detail["operation"], detail["outcome"]) == (background, "error")
+        assert client.get("/api/admin/overview", headers=owner, params=scoped).json()["count"] == 0
+    finally:
+        with SessionLocal.begin() as db:
+            db.execute(delete(TelemetryRecord).where(TelemetryRecord.release == release))
+
+
+def test_database_overview_uses_measured_requests_and_counts_only_pool_timeouts(client):
+    from app.models.telemetry import TelemetryRecord
+
+    owner = account(client, admin=True)
+    release = uuid.uuid4().hex
+    now = utcnow()
+    records = [
+        ("GET /api/words", "ok", {"db_acquire": 8, "db_query": 14}),
+        ("GET /api/words", "error", {"db_acquire": 120, "db_pool_timeouts": 1}),
+        ("GET /api/words", "error", {}),
+        ("GET /api/words", "ok", {"db_acquire": "bad sample", "db_query": True}),
+        ("GET /api/product-feedback/pilot", "error", {"db_acquire": 900, "db_pool_timeouts": 1}),
+    ]
+    with SessionLocal.begin() as db:
+        db.add_all([TelemetryRecord(trace_id=uuid.uuid4().hex, started_at=now, release=release,
+            source="server", operation=operation, outcome=outcome, duration_ms=1000, error_type="TimeoutError",
+            spans_json=json.dumps([{"name": "performance", "attributes": attributes}]))
+            for operation, outcome, attributes in records])
+
+    try:
+        scope = {"release": release}
+        stats = client.get("/api/admin/overview", headers=owner, params=scope).json()["database"]
+        assert stats == {"acquire_p95_ms": 120, "acquire_samples": 2, "query_p95_ms": 14,
+                         "query_samples": 1, "pool_timeouts": 1}
+        empty = client.get("/api/admin/overview", headers=owner,
+                           params=scope | {"operation": "GET /api/words/topics"}).json()["database"]
+        assert empty == {"acquire_p95_ms": None, "acquire_samples": 0, "query_p95_ms": None,
+                         "query_samples": 0, "pool_timeouts": 0}
+        assert "database" not in client.get("/api/admin/overview", headers=owner,
+                                           params=scope | {"source": "browser"}).json()
+    finally:
+        with SessionLocal.begin() as db:
+            db.execute(delete(TelemetryRecord).where(TelemetryRecord.release == release))
 
 
 def test_out_of_order_visit_updates_preserve_first_and_last_seen(client):

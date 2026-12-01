@@ -10,6 +10,7 @@ import { AdminApiError, getAdminOverview, getAdminTrace, getAdminTraces, getDepl
 import "../admin.css";
 
 const emptyTracePage: AdminTracePage = { items: [], total: 0 };
+const feedbackPoolOperation = "GET /api/product-feedback/pilot";
 const defaults: AdminFilters = { hours: 24, source: "server", operation: "", model: "", release: "", outcome: "", traffic: "unmarked", testRunId: "", delivery: "all" };
 const knownRelease = (release: string | null) => release && release !== "unknown" ? release : undefined;
 type ReleaseMode = "current" | "all" | "history";
@@ -53,6 +54,7 @@ const measurementLabels: Record<string, string> = {
   speech_fallback_failure: "回退音色失败原因",
   speech_fallback_error_code: "回退音色错误码",
   asr_reason: "识别结果分类", provider_code: "供应商错误码",
+  db_acquire: "获取数据库连接（ms）", db_query: "执行数据库查询（ms）", db_pool_timeouts: "数据库连接池超时次数",
   llm_tcp: "模型 TCP 建连（ms）", llm_tls: "模型 TLS 握手（ms）",
   llm_headers: "等待模型响应头阶段（ms）", llm_response_headers: "模型请求至响应头（ms）",
   llm_first_event: "模型首个非空响应行（ms）", llm_first_text: "模型请求至首字（ms）",
@@ -81,6 +83,7 @@ const speechDiagnosticValues: Record<string, Record<string, string>> = {
   speech_fallback_failure: speechFallbackFailures,
 };
 const names: Record<string, string> = {
+  [feedbackPoolOperation]: "反馈奖池 · 状态读取",
   "POST /api/chat/stream": "场景对话 · 流式回复", "POST /api/chat": "场景对话 · 普通回复",
   "POST /api/interview/score": "Interview · 四题评分", "POST /api/asr": "录音识别",
   "POST /api/asr/session": "直连识别 · 授权", "WS /api/asr/stream": "流式识别 · 后端中继",
@@ -195,7 +198,8 @@ export default function Admin() {
   const sourceRetention = data?.collection.sources?.[filters.source];
   const testBudget = sourceRetention?.test_budget;
   const testRetained = sourceRetention?.test_retained;
-  const useListCoverage = diagnostics && (Boolean(filters.outcome) || !data?.coverage);
+  const feedbackPoolScope = filters.source === "server" && filters.operation === feedbackPoolOperation;
+  const useListCoverage = diagnostics && (feedbackPoolScope || Boolean(filters.outcome) || !data?.coverage);
   const coverage = useListCoverage ? listCoverage : data?.coverage;
   const loading = checkingBrowserRelease || overviewLoading || listLoading;
   useEffect(() => {
@@ -299,6 +303,7 @@ export default function Admin() {
   }, [canRead, denied, diagnostics, userId, view, showsCalls, releaseMode, filters, offset, slow, revision, rejectAccess, inspect, currentServerRelease, currentBrowserRelease, serverRelease, setFilters, checkingBrowserRelease]);
 
   const operationOptions = [...new Set([filters.operation, ...(data?.facets?.operations ?? data?.operations ?? [])])].filter(Boolean);
+  const viewingFeedbackPool = feedbackPoolScope && data?.feedback_pool !== undefined;
   const update = (patch: Partial<AdminFilters>) => { setOffset(0); setFilters(old => ({ ...old, ...patch })); };
   const filterOutcome = (outcome: "error" | "timeout", inspectFirst = false) => {
     openFirstFailure.current = inspectFirst;
@@ -326,6 +331,18 @@ export default function Admin() {
     setDiagnosticFilters({ ...overviewFilters, source: "browser", operation: "speech.complete", model: "", release, outcome: "" });
     setOffset(0);
     setView("diagnostics");
+    window.requestAnimationFrame(() => document.querySelector(".admin-traces")?.scrollIntoView?.({ block: "start" }));
+  };
+  const openFeedbackDiagnostics = () => {
+    if (diagnostics) {
+      update({ operation: viewingFeedbackPool ? "" : feedbackPoolOperation, outcome: "" });
+    } else {
+      const release = overviewReleaseMode === "current" ? knownRelease(serverRelease) ?? "" : overviewFilters.release;
+      setDiagnosticReleaseMode(overviewReleaseMode);
+      setDiagnosticFilters({ ...overviewFilters, operation: feedbackPoolOperation, release, outcome: "" });
+      setOffset(0);
+      setView("diagnostics");
+    }
     window.requestAnimationFrame(() => document.querySelector(".admin-traces")?.scrollIntoView?.({ block: "start" }));
   };
   const changeSource = (source: "server" | "browser") => {
@@ -434,7 +451,7 @@ export default function Admin() {
         onChange={event => update({ delivery: event.target.value as AdminDelivery })}>
         <option value="all">全部上报</option><option value="replay">仅补报</option>
       </select></label>}
-      <label className="admin-operation">业务操作<select value={filters.operation} onChange={e => update({ operation: e.target.value })}><option value="">所有操作（混合样本）</option>{operationOptions.map(op => <option key={op} value={op}>{names[op] ?? op}</option>)}</select></label>
+      <label className="admin-operation">业务操作<select value={filters.operation} onChange={e => update({ operation: e.target.value })}><option value="">{filters.source === "server" && data?.database ? "全部业务操作" : "所有操作（混合样本）"}</option>{operationOptions.map(op => <option key={op} value={op}>{names[op] ?? op}</option>)}</select></label>
       {filters.source === "server" && <label>模型<select aria-label="模型" value={filters.model} onChange={e => update({ model: e.target.value })}><option value="">全部</option>{(data?.facets?.models ?? []).map(m => <option key={m}>{m}</option>)}</select></label>}
       <span className={`admin-release-state ${releaseMode}`} title={releaseMode === "current" ? selectedRelease ?? undefined : filters.release}>{versionLabel}</span>
     </div>}
@@ -444,7 +461,7 @@ export default function Admin() {
       aria-labelledby={diagnostics ? `admin-source-${filters.source}` : undefined}>
     <div className="admin-scope-caption"><span>{filters.operation ? names[filters.operation] ?? filters.operation : "全部业务概览"}{diagnostics && !filters.operation && " · 性能比较请先选同一种操作"} · {versionLabel}{filters.testRunId && ` · 批次 ${filters.testRunId}`}</span>{!checkingBrowserRelease && <span>{updatedAt ? `概览更新于 ${date(updatedAt)}` : "仅展示已采集的真实记录"}</span>}</div>
     {coverage && <SampleRange coverage={coverage} listOnly={useListCoverage} />}
-    {data?.count === 0 && releaseMode === "current" && knownRelease(selectedRelease) && <p className="admin-notice admin-empty-current" role="status">当前发布暂无可比较样本。可切换到「全部保留」或单个历史版本排障。</p>}
+    {data?.count === 0 && !viewingFeedbackPool && releaseMode === "current" && knownRelease(selectedRelease) && <p className="admin-notice admin-empty-current" role="status">当前发布暂无可比较样本。可切换到「全部保留」或单个历史版本排障。</p>}
     {releaseMode === "current" && filters.source === "server" && serverRelease === "unknown" && <p className="admin-notice" role="status">后端当前版本未知，无法按「当前发布」比较；当前显示全部保留样本。</p>}
     {checkingBrowserRelease && <p className="admin-loading" role="status">正在核对线上前端发布版本…</p>}
     {browserRelease === "unknown" && browserReleaseScope && <p className="admin-notice" role="status">暂时无法确认线上前端版本。浏览器数据按全部保留版本显示。</p>}
@@ -464,8 +481,8 @@ export default function Admin() {
       {filters.traffic === "test" && testBudget != null && testRetained != null && testRetained >= testBudget &&
         <p className="admin-notice">此来源已达到测试记录上限 {number(testBudget)} 条，时间窗可能不完整。</p>}
       {!diagnostics && data.collection.sources?.browser?.at_capacity && <p className="admin-notice">浏览器体验已达到 {number(data.collection.sources.browser.source_budget)} 条保留上限，语音体验的时间窗可能不完整。</p>}
-      <section className="admin-metrics" aria-label="运行指标">
-        <article><span><Activity size={16} />{filters.source === "server" ? "保留请求数" : "上报样本"}</span><strong>{number(data.count)}</strong><small>保留 {data.collection.retention_days} 天 · {data.collection.cleanup?.active ? '自动清理' : '写入时清理'}</small></article>
+      {!viewingFeedbackPool && <section className="admin-metrics" aria-label="运行指标">
+        <article><span><Activity size={16} />{filters.source === "server" ? (data.database ? "业务请求数" : "保留请求数") : "上报样本"}</span><strong>{number(data.count)}</strong><small>保留 {data.collection.retention_days} 天 · {data.collection.cleanup?.active ? '自动清理' : '写入时清理'}</small></article>
         <article><span><ShieldCheck size={16} />{filters.source === "server" ? "请求成功率" : "正常上报样本"}</span><strong>{filters.source === "browser" ? number(data.count - data.errors - data.timeouts - data.cancelled) : data.success_rate == null ? "—" : `${(data.success_rate * 100).toFixed(1)}%`}</strong><small>{filters.source === "server"
           ? `取消 ${data.cancelled} 次${data.fallbacks ? `、切填空 ${data.fallbacks} 次` : ""}排除`
           : "端侧自报，独立于后端成功数"}</small></article>
@@ -480,12 +497,29 @@ export default function Admin() {
               onClick={() => filterOutcome(data.errors > 0 ? "error" : "timeout", true)}><ArrowRight size={14} /></button>}
           </div>
         </article>
-      </section>
+      </section>}
+      {data.feedback_pool && <section className="admin-panel admin-feedback-traffic" aria-label="反馈奖池请求">
+        <div className="admin-panel-heading">
+          <h2><RefreshCw size={15} aria-hidden="true" />反馈奖池请求</h2>
+          <p>{number(data.feedback_pool.count)} 次读取 · {number(data.feedback_pool.errors)} 次失败 · {number(data.feedback_pool.timeouts)} 次超时</p>
+          <button className="admin-inline-link" onClick={openFeedbackDiagnostics} type="button">
+            {viewingFeedbackPool ? "返回业务调用" : "查看奖池调用"}<ArrowRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </section>}
+      {!viewingFeedbackPool && data.database && <section className="admin-panel admin-summary-panel" aria-labelledby="admin-database-heading">
+        <div className="admin-panel-heading"><h2 id="admin-database-heading"><Database size={16} aria-hidden="true" />数据库耗时</h2><span>业务请求 · 请求内累计耗时</span></div>
+        <dl>
+          <div><dt>获取连接 P95</dt><dd>{ms(data.database.acquire_p95_ms)}<small>{number(data.database.acquire_samples)} 个样本</small></dd></div>
+          <div><dt>执行查询 P95</dt><dd>{ms(data.database.query_p95_ms)}<small>{number(data.database.query_samples)} 个样本</small></dd></div>
+          <div><dt>连接池超时</dt><dd>{number(data.database.pool_timeouts)} 次<small>已捕获的连接池等待超时</small></dd></div>
+        </dl>
+      </section>}
       {filters.source === "browser" && data.asr_replays && <AsrReplaySummary summary={data.asr_replays}
         onlyReplays={filters.delivery === "replay"} />}
       {!diagnostics && data.experience && <ExperienceOverview experience={data.experience}
         onPlaybackDetails={openPlaybackDiagnostics} />}
-      <section className={`admin-panels${filters.source === "browser" ? " admin-panels-single" : ""}`}>
+      {!viewingFeedbackPool && <section className={`admin-panels${filters.source === "browser" ? " admin-panels-single" : ""}`}>
         <article className="admin-panel admin-trend"><div className="admin-panel-heading"><h2>耗时趋势</h2><span>每小时 P95 · 按业务分别统计</span></div>
           {data.trend.length ? (
             <>
@@ -527,7 +561,7 @@ export default function Admin() {
           <div className="admin-usage-coverage"><span>{data.pricing ? <>计价覆盖 <b>{data.pricing.priced_records} / {data.pricing.model_records}</b></> : <>完整用量 <b>{data.usage_known} / {data.count}</b></>}</span><span>首文本样本 <b>{data.ttft_known ?? 0}</b></span></div>
           <p>{data.pricing && data.pricing.model_records === 0 ? '当前没有模型调用样本。语音费用按所选引擎与讯飞资源包另计。' : `按公开单价重估已知用量，不代表实扣账单；${(data.pricing?.unknown_usage_records ?? 0) + (data.pricing?.unpriced_records ?? 0)} 条调用未完整计价。语音另计。`}</p>
         </article>}
-      </section>
+      </section>}
     </>}
     {diagnostics && <section className="admin-panel admin-traces" aria-label="调用记录">
       <div className="admin-panel-heading"><h2>调用记录 <span>{total} 条</span></h2><form className="admin-trace-lookup" onSubmit={event => {
@@ -580,7 +614,7 @@ const replayPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximum
 
 function AsrReplaySummary({ summary, onlyReplays }: { summary: AdminAsrReplays; onlyReplays: boolean }) {
   const { count, failed_count, unclassified_count, delay_samples, median_delay_ms } = summary;
-  return <section className="admin-panel admin-replay-summary" aria-labelledby="admin-replay-heading">
+  return <section className="admin-panel admin-summary-panel" aria-labelledby="admin-replay-heading">
     <div className="admin-panel-heading"><h2 id="admin-replay-heading">补报统计</h2>
       <span>按发生时间统计{onlyReplays && " · 比例基于全部上报"}</span></div>
     <dl>

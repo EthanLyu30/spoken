@@ -58,6 +58,34 @@ it("refreshes current browser diagnostics against the deployed release with an o
   expect(screen.getAllByText(/当前发布（5e8da79282）/).length).toBeGreaterThan(0);
 });
 
+it("shows database timings and opens feedback pool diagnostics within the current scope", async () => {
+  const pollTime = "2026-11-12T11:30:00.000Z";
+  fetcher.mockImplementation(async (url: string) => new Response(JSON.stringify(url.includes("/overview")
+    ? { ...overview, count: 24, server_release: deployedRelease, feedback_pool: { count: 40, errors: 2, timeouts: 1 },
+      coverage: { oldest_at: null, newest_at: null },
+      database: { acquire_p95_ms: 45, acquire_samples: 22, query_p95_ms: 12, query_samples: 21, pool_timeouts: 1 } }
+    : { items: [], total: 1, coverage: { oldest_at: pollTime, newest_at: pollTime } }), { status: 200 }));
+  show("overview");
+  await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.includes("/overview")
+    && releaseParam(url) === deployedRelease)).toBe(true));
+  await waitFor(() => {
+    const database = screen.getByRole("region", { name: "数据库耗时" });
+    expect(within(database).getByText("45 ms")).toBeVisible();
+    expect(within(database).getByText("12 ms")).toBeVisible();
+    expect(within(database).getByText("22 个样本")).toBeVisible();
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "查看奖池调用" }));
+  await waitFor(() => expect(fetcher.mock.calls.some(([url]) => {
+    const query = new URL(url, "http://localhost");
+    return query.pathname.endsWith("/traces") && query.searchParams.get("operation") === "GET /api/product-feedback/pilot"
+      && query.searchParams.get("release") === deployedRelease && query.searchParams.get("traffic") === "unmarked";
+  })).toBe(true));
+  const range = await screen.findByText(/调用列表样本范围/);
+  expect(range.querySelector("time")?.dateTime).toBe(pollTime);
+  expect(screen.queryByRole("region", { name: "数据库耗时" })).not.toBeInTheDocument();
+});
+
 it("labels non-model operations by type instead of claiming a missing model", () => {
   expect(modelLabel({ ...trace, operation: "DELETE /api/words/{word_id}", model: null })).toBe("数据删除");
   expect(modelLabel({ ...trace, operation: "POST /api/telemetry/visit", model: null })).toBe("非模型调用");

@@ -4,11 +4,12 @@ from time import perf_counter, thread_time
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 
 METRICS = frozenset({
-    "db_acquire", "db_query", "db_queries", "db_commit", "stats_cpu", "insights_cpu",
+    "db_acquire", "db_query", "db_queries", "db_commit", "db_pool_timeouts", "stats_cpu", "insights_cpu",
     "response_ready", "llm_tcp", "llm_tls", "llm_headers", "llm_first_text", "llm_last_text", "llm_done", "llm_tail", "llm_total",
     "llm_prompt_cache_hit_tokens", "llm_prompt_cache_miss_tokens",
     "llm_response_headers", "llm_first_event", "llm_headers_to_text", "llm_keepalives_before_text",
@@ -57,7 +58,7 @@ def measure(name, *, cpu=False):
 def server_timing(trace):
     with trace.performance_lock:
         values = numeric(trace.performance)
-    return ", ".join(f'{name};desc="{int(value)}"' if name in {"db_queries", "tts_cache_hit", "tts_cache_miss", "tts_warmup_hit", "tts_warmup_miss", "llm_keepalives_before_text", "llm_prompt_cache_hit_tokens", "llm_prompt_cache_miss_tokens"} else f"{name};dur={value:.3f}"
+    return ", ".join(f'{name};desc="{int(value)}"' if name in {"db_queries", "db_pool_timeouts", "tts_cache_hit", "tts_cache_miss", "tts_warmup_hit", "tts_warmup_miss", "llm_keepalives_before_text", "llm_prompt_cache_hit_tokens", "llm_prompt_cache_miss_tokens"} else f"{name};dur={value:.3f}"
                      for name, value in sorted(values.items()))
 
 
@@ -67,7 +68,20 @@ class MeasuredSession(Session):
         # and transaction setup. Warm transaction lookups are included as well.
         # Never call connection() in get_db: auth validation must remain first.
         with measure("db_acquire"):
-            return super()._connection_for_bind(*args, **kwargs)
+            try:
+                return super()._connection_for_bind(*args, **kwargs)
+            except PoolTimeout:
+                add("db_pool_timeouts", 1)
+                raise
+
+    def flush(self, objects=None):
+        # ORM writes may acquire their first connection inside a flush, including
+        # a flush triggered by commit. That path bypasses Session._connection_for_bind.
+        try:
+            return super().flush(objects)
+        except PoolTimeout:
+            add("db_pool_timeouts", 1)
+            raise
 
     def commit(self):
         # Includes flush and transaction commit; overlaps query time if flush emits SQL.

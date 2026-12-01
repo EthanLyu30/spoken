@@ -100,7 +100,7 @@ async def list_traces(request: Request, options: dict = Depends(filters), db: Se
 
 
 def _list(options, db, limit, offset, slow_first):
-    scope = conditions(**options)
+    scope = conditions(**options, business_only=not options.get("operation"))
     query = select(TelemetryRecord).where(*scope)
     order = TelemetryRecord.started_at.desc() if options.get("source") == "browser" else TelemetryRecord.id.desc()
     if slow_first:

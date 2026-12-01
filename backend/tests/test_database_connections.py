@@ -4,7 +4,9 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.pool import QueuePool
 
 import app.db as database
 from app.main import app
@@ -27,6 +29,28 @@ def test_closed_idle_connection_is_replaced_before_business_query():
     with database.engine.connect() as connection:
         assert connection.exec_driver_sql("SELECT 42").scalar_one() == 42
         assert connection.connection.dbapi_connection is not raw
+
+
+@pytest.mark.parametrize("operation", ["execute", "flush", "commit"])
+def test_exhausted_pool_records_a_connection_acquisition_timeout(operation):
+    from app.core.observability import TraceContext
+    from app.core.performance import MeasuredSession
+    from app.models.user import User
+
+    engine = create_engine("sqlite://", poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=0)
+    trace = TraceContext("GET /api/words")
+    try:
+        with engine.connect(), MeasuredSession(bind=engine) as session:
+            with pytest.raises(PoolTimeout), trace:
+                if operation == "execute":
+                    session.execute(text("SELECT 1"))
+                else:
+                    session.add(User(email="pool-test@example.com"))
+                    getattr(session, operation)()
+        assert trace.performance.get("db_pool_timeouts") == 1
+        assert "db_query" not in trace.performance
+    finally:
+        engine.dispose()
 
 
 def test_legacy_telemetry_migration_preserves_rows_and_is_repeatable(tmp_path, monkeypatch):

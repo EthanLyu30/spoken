@@ -16,12 +16,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.performance import numeric
 from app.db import SessionLocal
 from app.models.telemetry import AdminAccount, AdminBootstrap, TelemetryRecord
 from app.models.user import User
 
 
 TEST_RETENTION_DIVISOR = 10
+FEEDBACK_POOL_OPERATION = "GET /api/product-feedback/pilot"
 
 def is_admin(db: Session, user_id: int) -> bool:
     return db.get(AdminAccount, user_id) is not None
@@ -268,9 +270,11 @@ def percentiles(values):
 
 
 def conditions(hours=24, source="server", operation=None, model=None, release=None, outcome=None,
-               traffic="all", test_run_id=None, delivery="all"):
+               traffic="all", test_run_id=None, delivery="all", *, business_only=False):
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
     filters = [TelemetryRecord.started_at >= cutoff, TelemetryRecord.source == source]
+    if source == "server" and business_only:
+        filters.append(TelemetryRecord.operation != FEEDBACK_POOL_OPERATION)
     for column, value in [(TelemetryRecord.operation, operation), (TelemetryRecord.model, model),
                           (TelemetryRecord.release, release)]:
         if value:
@@ -411,12 +415,36 @@ def sample_coverage(oldest: datetime | None, newest: datetime | None) -> dict[st
     }
 
 
+def _database_summary(db, scope):
+    acquire, query = [], []
+    pool_timeouts = 0
+    statement = select(TelemetryRecord.spans_json).where(*scope).execution_options(yield_per=256)
+    for raw in db.scalars(statement):
+        for span in _read_spans(raw):
+            if not isinstance(span, dict) or span.get("name") != "performance":
+                continue
+            attributes = span.get("attributes")
+            if not isinstance(attributes, dict):
+                continue
+            measured = numeric(attributes)
+            if "db_acquire" in measured:
+                acquire.append(measured["db_acquire"])
+            if "db_query" in measured:
+                query.append(measured["db_query"])
+            pool_timeouts += measured.get("db_pool_timeouts", 0)
+            break
+    return {"acquire_p95_ms": percentiles(acquire)["p95"], "acquire_samples": len(acquire),
+            "query_p95_ms": percentiles(query)["p95"], "query_samples": len(query),
+            "pool_timeouts": pool_timeouts}
+
+
 def overview(db, **filters):
     from app.services.model_pricing import pricing_summary
     source = filters.get("source", "server")
+    scope = conditions(**filters, business_only=True)
     rows = db.execute(select(TelemetryRecord.duration_ms, TelemetryRecord.ttft_ms,
         TelemetryRecord.diagnostic_outcome.label("outcome"), TelemetryRecord.input_tokens, TelemetryRecord.output_tokens,
-        TelemetryRecord.started_at, TelemetryRecord.operation, TelemetryRecord.model).where(*conditions(**filters))).all()
+        TelemetryRecord.started_at, TelemetryRecord.operation, TelemetryRecord.model).where(*scope)).all()
     completed = [r for r in rows if r.outcome != "cancelled"]
     evaluated = [r for r in completed if r.outcome != "fallback"]
     known = [r for r in rows if r.input_tokens is not None and r.output_tokens is not None]
@@ -451,4 +479,12 @@ def overview(db, **filters):
                   for (time, op), group in sorted(buckets.items())]}
     if source == "browser":
         result["asr_replays"] = _asr_replay_summary(db, **filters)
+    else:
+        result["database"] = _database_summary(db, scope)
+        if filters.get("operation") in (None, "", FEEDBACK_POOL_OPERATION):
+            background = conditions(**(filters | {"operation": FEEDBACK_POOL_OPERATION}))
+            counts = dict(db.execute(select(TelemetryRecord.outcome, func.count()).where(*background)
+                                     .group_by(TelemetryRecord.outcome)).all())
+            result["feedback_pool"] = {"count": sum(counts.values()), "errors": counts.get("error", 0),
+                                       "timeouts": counts.get("timeout", 0)}
     return result
