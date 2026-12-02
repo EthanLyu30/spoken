@@ -102,9 +102,13 @@ class WordTranslationGrade(BaseModel):
     feedback: str = Field(min_length=1, max_length=160)
 
 
+WordReviewActivity = Literal["learn", "due", "early"]
+
+
 class WordReview(BaseModel):
     remembered: bool
     uncertain: bool = False
+    activity: WordReviewActivity | None = None
     client_request_id: str | None = Field(default=None, min_length=1, max_length=80)
     # Echo the canonical timestamp from the card, without dropping precision.
     created_at: str | None = Field(default=None, min_length=1, max_length=40)

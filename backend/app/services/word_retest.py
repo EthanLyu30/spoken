@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, func, select, true
+from sqlalchemy import and_, delete, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.models.word import WordEntry
@@ -10,6 +10,10 @@ from app.models.word_retest import WordRetest, WordRetestItem
 from app.schemas.word import Word, WordSource
 from app.schemas.word_retest import Rating, RetestItem, RetestRound, RetestState, StartRetest
 from app.services import progress, scene_bookmarks, words
+
+
+_ACTUAL_RATINGS = ("familiar", "uncertain", "forgot")
+_REINFORCEMENT_GAP = 2
 
 
 def _current(db: Session, owner: str) -> WordRetest | None:
@@ -25,32 +29,57 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
     # Under READ COMMITTED, picking the next item in a second statement can
     # observe a rating that the counts missed. Read the whole round together.
     active = select(WordRetest.id).where(WordRetest.client_id == owner).cte("active_retest")
+    # Positions are unique within this round. The frozen rating still counts
+    # when its word has since been deleted.
+    later_ratings = func.count().filter(WordRetestItem.rating.in_(_ACTUAL_RATINGS)).over(
+        order_by=WordRetestItem.position, rows=(1, None),
+    )
     members = (select(WordRetestItem.position, WordRetestItem.kind, WordRetestItem.rating,
-                      WordEntry.id.label("live_word_id"))
+                      WordRetestItem.reinforcement_order, WordRetestItem.reinforced,
+                      WordEntry.id.label("live_word_id"), later_ratings.label("later_ratings"))
         .select_from(WordRetestItem)
         .join(active, WordRetestItem.retest_id == active.c.id)
         .outerjoin(WordEntry, _matching_word(owner)).cte("retest_members"))
     m = members.c
+    reinforcement_pending = and_(m.reinforcement_order.is_not(None), m.reinforced.is_(False))
+    reinforcement_eligible = and_(reinforcement_pending, m.later_ratings >= _REINFORCEMENT_GAP)
+    live = m.live_word_id.is_not(None)
+    unrated = m.rating.is_(None)
+    assessment_pending = and_(unrated, live)
     totals = select(
         func.count().filter(m.kind != "sentence").label("words"),
         func.count().filter(m.kind == "sentence").label("sentences"),
         func.count().filter(m.rating == "familiar").label("familiar"),
         func.count().filter(m.rating == "uncertain").label("uncertain"),
         func.count().filter(m.rating == "forgot").label("forgot"),
-        func.count().filter(m.rating.is_(None), m.live_word_id.is_(None)).label("skipped"),
+        func.count().filter(or_(m.rating == "unavailable", and_(unrated, m.live_word_id.is_(None)))).label("skipped"),
+        func.count().filter(assessment_pending).label("assessment_remaining"),
+        func.count().filter(reinforcement_eligible, live).label("reinforcement_remaining"),
+        func.count().filter(reinforcement_pending, live, m.later_ratings < _REINFORCEMENT_GAP).label("reinforcement_deferred"),
     ).subquery()
-    pending = (select(m.position, m.live_word_id).where(m.rating.is_(None), m.live_word_id.is_not(None))
-               .order_by(m.position).limit(1).subquery())
-    row = db.execute(select(active.c.id, *totals.c, pending.c.position, WordEntry)
+    rated = m.rating.is_not(None)
+    pending = (select(m.position, m.live_word_id, rated.label("reinforcement"))
+               .where(live, or_(unrated, reinforcement_eligible))
+               .order_by(rated, m.reinforcement_order, m.position).limit(1).subquery())
+    row = db.execute(select(active.c.id, *totals.c, pending.c.position, pending.c.reinforcement, WordEntry)
         .select_from(active).join(totals, true()).outerjoin(pending, true())
         .outerjoin(WordEntry, WordEntry.id == pending.c.live_word_id)
         .execution_options(populate_existing=True)).one_or_none()
     if row is None:
         return None
-    retest_id, word_count, sentence_count, familiar, uncertain, forgot, skipped, position, word = row
+    (retest_id, word_count, sentence_count, familiar, uncertain, forgot, skipped, assessment_remaining,
+     remaining, deferred,
+     position, reinforcement, word) = row
+    if assessment_remaining:
+        remaining += deferred
+        deferred = 0
+    item = None
+    if word is not None:
+        item = RetestItem(position=position, word=Word.model_validate(word),
+                          phase="reinforcement" if reinforcement else "assessment")
     return RetestRound(id=retest_id, words=word_count, sentences=sentence_count, familiar=familiar,
-        uncertain=uncertain, forgot=forgot, skipped=skipped,
-        next_item=RetestItem(position=position, word=Word.model_validate(word)) if word is not None else None)
+        uncertain=uncertain, forgot=forgot, skipped=skipped, reinforcement_remaining=remaining,
+        reinforcement_deferred=deferred, next_item=item)
 
 
 def _unadded(db: Session, owner: str, entries: list[WordEntry]):
@@ -63,11 +92,20 @@ def _unadded(db: Session, owner: str, entries: list[WordEntry]):
                 yield scene, cue
 
 
-def read(db: Session, owner: str) -> RetestState:
+def _visible_round(round: RetestRound, *, spaced: bool) -> RetestRound:
+    if not spaced and round.next_item is not None and round.next_item.phase == "reinforcement":
+        # Old clients can only answer assessment items.
+        return round.model_copy(update={"next_item": None})
+    return round
+
+
+def read(db: Session, owner: str, *, spaced: bool = False) -> RetestState:
     entries = words.list_words(db, owner)
     sentences = sum(entry.kind == "sentence" for entry in entries)
+    current = _describe(db, owner)
     return RetestState(words=len(entries) - sentences, sentences=sentences,
-        unadded_scene=sum(1 for _ in _unadded(db, owner, entries)), round=_describe(db, owner))
+        unadded_scene=sum(1 for _ in _unadded(db, owner, entries)),
+        round=_visible_round(current, spaced=spaced) if current is not None else None)
 
 
 def discard(db: Session, retest_id: str) -> None:
@@ -79,8 +117,11 @@ def begin(db: Session, owner: str, payload: StartRetest, timezone: str) -> Retes
     progress.lock_owner(db, owner)
     previous = _describe(db, owner)
     if previous is not None and (previous.next_item or payload.replace_id != previous.id):
+        visible = _visible_round(previous, spaced=payload.spaced)
+        if previous.next_item is not None and visible.next_item is None and payload.replace_id == previous.id:
+            raise ValueError("本轮还有补练，请刷新页面后继续。")
         db.commit()
-        return previous
+        return visible
     entries = words.list_words(db, owner)
     if payload.include_scene:
         for scene, cue in _unadded(db, owner, entries):
@@ -109,26 +150,53 @@ def begin(db: Session, owner: str, payload: StartRetest, timezone: str) -> Retes
     return result
 
 
-def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating, timezone: str) -> RetestRound:
+def _reinforce(db: Session, owner: str, item: WordRetestItem, *, live: bool) -> None:
+    if item.reinforcement_order is None:
+        raise ValueError("这条表达没有待巩固记录，请刷新后继续。")
+    if item.reinforced or not live:
+        return
+    current = _describe(db, owner)
+    assert current is not None
+    pending = current.next_item
+    if pending is not None and pending.phase == "reinforcement" and pending.position == item.position:
+        item.reinforced = True
+    else:
+        raise ValueError("请按当前重测顺序完成巩固。")
+
+
+def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating, timezone: str,
+         *, followup: bool = False, spaced: bool = False) -> RetestRound:
     progress.lock_owner(db, owner)
     retest = _current(db, owner)
     item = db.get(WordRetestItem, (retest_id, position)) if retest and retest.id == retest_id else None
     if item is None:
         raise LookupError("没找到这条重测记录。")
-    if item.rating is not None and item.rating != rating:
-        raise ValueError("这条表达已在另一处定级，请刷新后继续。")
-    if item.rating is None:
-        entry = words.get_word(db, owner, item.word_id)
-        if entry is not None and entry.created_at == item.word_created_at:
-            item.rating = rating
+    entry = words.get_word(db, owner, item.word_id, created_at=item.word_created_at.isoformat())
+    if rating == "reinforced":
+        _reinforce(db, owner, item, live=entry is not None)
+    elif item.rating is not None:
+        if item.rating != rating:
+            raise ValueError("这条表达已在另一处定级，请刷新后继续。")
+    elif entry is not None:
+        item.rating = rating
+        queue_followup = rating == "forgot" and followup
+        if queue_followup:
+            # Assign the random sort key once so the tail can resume in the same order.
+            item.reinforcement_order = uuid4().hex
+        if rating != "unavailable":
             if rating != "familiar":
                 entry.mastered = False
             words.apply_locked_review(db, entry, rating == "familiar", timezone,
-                                      uncertain=rating == "uncertain", commit=False)
+                                      uncertain=rating == "uncertain", commit=False,
+                                      activity="retest" if spaced or queue_followup else None)
+    db.flush()
     result = _describe(db, owner)
     assert result is not None
+    confirmed = item.reinforced if rating == "reinforced" else item.rating == rating
+    if entry is not None and confirmed:
+        result.confirmed_rating = rating
     db.commit()
-    return result
+    return _visible_round(result, spaced=spaced)
 
 
 def claim(db: Session, device: str, owner: str) -> None:

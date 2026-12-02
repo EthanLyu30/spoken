@@ -170,14 +170,20 @@ def test_claim_collision_preserves_account_receipt_and_single_practice_credit(cl
 def test_review_key_cannot_replay_onto_recycled_word_id(client):
     first = word(client)
     body = {"remembered": True, "client_request_id": "review"}
-    assert client.post(f"/api/words/{first}/review", json=body).status_code == 200
+    original = client.post(f"/api/words/{first}/review", json=body)
+    assert original.status_code == 200
     assert client.delete(f"/api/words/{first}").status_code == 204
     # Deliberately recycle the primary key, as SQLite may do after a delete.
     with SessionLocal() as db:
-        db.add(WordEntry(id=first, client_id=client.headers["X-Client-Id"], text="replacement"))
+        db.add(WordEntry(id=first, client_id=client.headers["X-Client-Id"], text=original.json()["text"]))
         db.commit()
+    before, = client.get("/api/words").json()
+    assert before["created_at"] != original.json()["created_at"]
     assert client.post(f"/api/words/{first}/review", json=body).status_code == 409
-    assert client.get("/api/words").json()[0]["box"] == 0
+    assert client.post(f"/api/words/{first}/review", json={
+        **body, "activity": "due", "created_at": before["created_at"],
+    }).status_code == 409
+    assert client.get("/api/words").json() == [before]
 
 
 def test_old_review_retry_returns_current_schedule_without_repeating_review(client):

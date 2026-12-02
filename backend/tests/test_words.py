@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
@@ -557,6 +558,46 @@ def test_rechecks_rejected_conditionals_without_waiving_meaning_changes(monkeypa
     assert len(calls) == 2 and calls[0] == calls[1]
 
 
+@pytest.mark.parametrize("failed_check", ["provider", "invalid_json", "invalid_fields"])
+def test_conditional_verifier_failure_allows_retry_without_a_verdict(monkeypatch, failed_check):
+    from app.services.deepseek import DeepSeekError
+
+    provisional = '{"verdict":"different","feedback":"Provider-only diagnostic."}'
+    accepted = '{"same_condition":true,"same_outcome":true,"same_other_details":true}'
+    failure = {
+        "provider": DeepSeekError("Provider-only diagnostic."),
+        "invalid_json": "Provider-only diagnostic.",
+        "invalid_fields": '{"same_condition":"true","internal":"Provider-only diagnostic."}',
+    }[failed_check]
+    replies = iter((provisional, failure, provisional, accepted))
+
+    class Judge:
+        async def chat(self, _messages, **_kwargs):
+            reply = next(replies)
+            if isinstance(reply, DeepSeekError):
+                raise reply
+            return reply
+
+    monkeypatch.setitem(app.dependency_overrides, get_client, Judge)
+    owner = {"X-Client-Id": uuid4().hex}
+    reference = "We can adjust the price if we change the delivery date."
+    saved = client.post("/api/words", headers=owner, json={
+        "text": reference, "meaning": "如果我们调整交期，就可以调整价格。", "example": reference, "kind": "sentence",
+    })
+    assert saved.status_code == 201
+    path = f"/api/words/{saved.json()['id']}/translation"
+    payload = {"answer": "We could change the price as long as we reschedule delivery."}
+
+    failed = client.post(path, headers=owner, json=payload)
+    assert failed.status_code == 503
+    assert set(failed.json()) == {"detail"}
+    assert "Provider-only diagnostic." not in failed.text
+
+    retried = client.post(path, headers=owner, json=payload)
+    assert retried.status_code == 200
+    assert retried.json()["verdict"] == "equivalent"
+
+
 def test_srs_review_updates_box_and_due():
     r = client.post(
         "/api/words",
@@ -608,6 +649,135 @@ def test_recall_after_forgetting_has_one_progress_item_and_preserves_saved_due_d
         rows = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner, LearningEvent.event_type == "word_reviewed")).all()
         assert len(rows) == 2  # Two spaced-repetition decisions, one distinct expression for progress.
         assert progress._sql_activity(db, owner, "Asia/Shanghai", date.today()).reviewed == 1
+
+
+def test_spaced_first_pass_promotes_only_when_due_and_serializes_concurrent_reviews():
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "in due course", "meaning": "在适当的时候", "example": "I will let you know in due course.",
+    }).json()
+    path = f"/api/words/{saved['id']}/review"
+    first_pass = {"remembered": True, "created_at": saved["created_at"]}
+    learned = client.post(path, headers=owner, json={**first_pass, "activity": "learn"}).json()
+    assert learned["box"] == 1
+    assert datetime.fromisoformat(learned["due_at"]) - datetime.fromisoformat(learned["last_reviewed"]) == timedelta(days=1)
+
+    due_pass = {**first_pass, "activity": "due"}
+    too_early = client.post(path, headers=owner, json=due_pass).json()
+    assert (too_early["box"], too_early["due_at"]) == (1, learned["due_at"])
+
+    def make_due():
+        with SessionLocal() as db:
+            db.get(WordEntry, saved["id"]).due_at = datetime(2020, 1, 1)
+            db.commit()
+
+    make_due()
+    early = client.post(path, headers=owner, json={**first_pass, "activity": "early"}).json()
+    assert early["box"] == 1
+    assert datetime.fromisoformat(early["due_at"]) - datetime.fromisoformat(early["last_reviewed"]) == timedelta(days=1)
+
+    make_due()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(lambda key: client.post(path, headers=owner,
+            json={**due_pass, "client_request_id": key}), ("first-tab", "second-tab")))
+    assert [response.status_code for response in responses] == [200, 200]
+    one, two = (response.json() for response in responses)
+    assert one["box"] == two["box"] == 2
+    assert one["due_at"] == two["due_at"]
+    assert datetime.fromisoformat(one["due_at"]) - min(
+        datetime.fromisoformat(row["last_reviewed"]) for row in (one, two)
+    ) == timedelta(days=2)
+    replay = client.post(path, headers=owner, json={**due_pass, "client_request_id": "first-tab"})
+    assert replay.json() == client.get("/api/words", headers=owner).json()[0]
+    assert client.post(path, headers=owner, json={
+        **first_pass, "activity": "early", "client_request_id": "first-tab",
+    }).status_code == 409
+
+
+@pytest.mark.parametrize(("activity", "remembered", "uncertain"), [
+    ("learn", True, False),
+    ("due", False, False),
+    ("early", False, True),
+])
+def test_spaced_review_replays_a_legacy_receipt_without_changing_the_schedule(activity, remembered, uncertain):
+    owner = uuid4().hex
+    headers = {"X-Client-Id": owner}
+    saved = client.post("/api/words", headers=headers, json={
+        "text": "for the time being", "meaning": "暂时", "example": "That will do for the time being.",
+    }).json()
+    path = f"/api/words/{saved['id']}/review"
+    legacy_payload = {"remembered": remembered, "uncertain": uncertain, "client_request_id": "queued-review"}
+    # An older server accepted these fields and ignored activity and created_at.
+    assert client.post(path, headers=headers, json=legacy_payload).status_code == 200
+    replay_payload = {**legacy_payload, "activity": activity, "created_at": saved["created_at"]}
+    latest = client.post(path, headers=headers, json={
+        **replay_payload, "remembered": True, "uncertain": False, "client_request_id": "later-review",
+    })
+    assert latest.status_code == 200
+
+    replay = client.post(path, headers=headers, json=replay_payload)
+    assert replay.status_code == 200
+    assert replay.json() == latest.json()
+    assert client.post(path, headers=headers, json=legacy_payload).json() == latest.json()
+    for changed_input in ({"remembered": not remembered}, {"uncertain": not uncertain}):
+        conflict = client.post(path, headers=headers, json={**replay_payload, **changed_input})
+        assert conflict.status_code == 409
+
+    assert client.get("/api/words", headers=headers).json() == [latest.json()]
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(
+            LearningEvent.client_id == owner, LearningEvent.event_type == "word_reviewed",
+        )).all()
+        assert len(events) == 2
+
+
+def test_spaced_wrong_and_uncertain_keep_box_zero_on_early_recall():
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "get back to you", "meaning": "回复你", "example": "I will get back to you.",
+    }).json()
+    path = f"/api/words/{saved['id']}/review"
+    first_pass = {"remembered": True, "created_at": saved["created_at"]}
+    wrong = client.post(path, headers=owner, json={**first_pass, "remembered": False, "activity": "learn"}).json()
+    assert (wrong["box"], wrong["familiarity"]) == (0, "forgot")
+    assert datetime.fromisoformat(wrong["due_at"]) - datetime.fromisoformat(wrong["last_reviewed"]) == timedelta(minutes=30)
+
+    seen_too_early = client.post(path, headers=owner, json={**first_pass, "activity": "due"}).json()
+    assert (seen_too_early["box"], seen_too_early["familiarity"], seen_too_early["due_at"]) == (0, "familiar", wrong["due_at"])
+
+    uncertain = {**first_pass, "activity": "early", "uncertain": True}
+    second_pass = client.post(path, headers=owner, json=uncertain).json()
+    assert (second_pass["box"], second_pass["familiarity"], second_pass["due_at"]) == (0, "uncertain", wrong["due_at"])
+    with SessionLocal() as db:
+        db.get(WordEntry, saved["id"]).due_at = datetime(2020, 1, 1)
+        db.commit()
+    delayed = client.post(path, headers=owner, json={**uncertain, "activity": "due"}).json()
+    assert delayed["box"] == 0
+    assert datetime.fromisoformat(delayed["due_at"]) - datetime.fromisoformat(delayed["last_reviewed"]) == timedelta(hours=12)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_spaced_miss_returns_mastered_expression_to_its_owners_due_list(uncertain):
+    owner = {"X-Client-Id": uuid4().hex}
+    other_owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "in due course", "meaning": "在适当的时候", "example": "I will let you know in due course.",
+    }).json()
+    path = f"/api/words/{saved['id']}"
+    assert client.patch(path, headers=owner, json={"mastered": True}).json()["mastered"]
+
+    rated = client.post(path + "/review", headers=owner, json={
+        "remembered": False, "uncertain": uncertain, "activity": "early", "created_at": saved["created_at"],
+    })
+    assert rated.status_code == 200
+    assert rated.json()["mastered"] is False
+    assert client.get("/api/words/due", headers=owner).json() == []
+    with SessionLocal() as db:
+        db.get(WordEntry, saved["id"]).due_at = datetime(2020, 1, 1)
+        db.commit()
+    due, = client.get("/api/words/due", headers=owner).json()
+    assert due["id"] == saved["id"]
+    assert client.get("/api/words/due", headers=other_owner).json() == []
 
 
 def test_review_missing_404():

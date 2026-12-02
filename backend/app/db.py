@@ -114,6 +114,7 @@ def init_db() -> None:
     _migrate_session_identity()
     _migrate_telemetry_errors()
     _migrate_feedback_payouts()
+    _migrate_retest_reinforcement()
     from app.services.progress import backfill_progress
 
     backfill_progress(engine)
@@ -208,6 +209,22 @@ def _migrate_session_identity() -> None:
             conn.exec_driver_sql("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS custom JSON")
             conn.exec_driver_sql("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS scored BOOLEAN NOT NULL DEFAULT TRUE")
         conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_owner_practice ON sessions (client_id, client_session_id)")
+
+
+def _migrate_retest_reinforcement() -> None:
+    columns = {
+        "reinforcement_order": "VARCHAR(32)",
+        "reinforced": "BOOLEAN NOT NULL DEFAULT FALSE",
+    }
+    with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            existing = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(word_retest_items)")}
+            for column, definition in columns.items():
+                if column not in existing:
+                    conn.exec_driver_sql(f"ALTER TABLE word_retest_items ADD COLUMN {column} {definition}")
+        else:
+            for column, definition in columns.items():
+                conn.exec_driver_sql(f"ALTER TABLE word_retest_items ADD COLUMN IF NOT EXISTS {column} {definition}")
 
 
 def get_db() -> Iterator[Session]:

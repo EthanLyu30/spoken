@@ -28,14 +28,14 @@ def payload_hash(payload: dict) -> str:
 
 
 def find(db: Session, owner: str, operation: str, key: str | None,
-         fingerprint: str) -> RequestReceipt | None:
+         fingerprint: str, *, legacy_fingerprint: str | None = None) -> RequestReceipt | None:
     if key is None:
         return None
     receipt = db.get(RequestReceipt, (owner, operation, key))
     if receipt is not None:
         if operation == "practice" and not receipt.payload_hash:
             raise DeletedPracticeRecord
-        if receipt.payload_hash != fingerprint:
+        if receipt.payload_hash not in (fingerprint, legacy_fingerprint):
             raise RequestConflict("client_request_id was already used with different input")
     return receipt
 

@@ -1,11 +1,16 @@
 """Regression coverage for an idle connection closed outside SQLAlchemy."""
 from concurrent.futures import ThreadPoolExecutor
+from socket import socket
+from threading import Event
+from time import perf_counter
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
 import app.db as database
@@ -17,6 +22,150 @@ def test_ready_probe_round_trips_to_the_database():
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "app": "Spoken", "database": "ok"}
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("scheme", ["postgresql", "postgresql+psycopg", "postgresql+psycopg2"])
+def test_ready_closes_a_stalled_postgres_connection_and_probes_again(monkeypatch, scheme):
+    from app.api import health
+
+    probe_app = FastAPI()
+    probe_app.include_router(health.router, prefix="/api")
+
+    async def wait_for_timed_out_probe():
+        assert not await probe_app.state.readiness_probe
+
+    monkeypatch.setattr(health, "_READY_DEADLINE_SECONDS", 0.2)
+    with socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(1)
+        port = listener.getsockname()[1]
+        engine = create_engine(f"{scheme}://probe:probe@127.0.0.1:{port}/probe?sslmode=disable")
+        monkeypatch.setattr(database, "engine", engine)
+        try:
+            with TestClient(probe_app) as client:
+                for _ in range(2):
+                    response = client.get("/api/ready")
+                    assert response.status_code == 503
+                    assert response.headers["cache-control"] == "no-store"
+                    stalled, _ = listener.accept()
+                    with stalled:
+                        stalled.settimeout(1)
+                        assert stalled.recv(4096)  # Startup request. Never acknowledge it.
+                        assert stalled.recv(4096) == b""
+                    client.portal.call(wait_for_timed_out_probe)
+                assert client.get("/api/health").status_code == 200
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.skipif(database.engine.dialect.name != "postgresql", reason="requires PostgreSQL")
+def test_ready_closes_connection_on_postgres_query_timeout_and_recovers(monkeypatch, caplog):
+    from psycopg import AsyncConnection
+
+    from app.api import health
+
+    probe_app = FastAPI()
+    probe_app.include_router(health.router, prefix="/api")
+    connections = []
+    execute = AsyncConnection.execute
+
+    async def delay_first_query(connection, statement):
+        connections.append(connection)
+        return await execute(connection, "SELECT pg_sleep(3)" if len(connections) == 1 else statement)
+
+    async def wait_for_timed_out_probe():
+        assert not await probe_app.state.readiness_probe
+
+    monkeypatch.setattr(AsyncConnection, "execute", delay_first_query)
+    monkeypatch.setattr(health, "_READY_DEADLINE_SECONDS", 0.7)
+    with TestClient(probe_app) as client:
+        assert client.get("/api/ready").status_code == 503
+        client.portal.call(wait_for_timed_out_probe)
+        assert "Readiness probe deadline exceeded phase=query" in caplog.text
+        assert len(connections) == 1 and connections[0].closed
+        assert client.get("/api/health").status_code == 200
+        response = client.get("/api/ready")
+        assert response.status_code == 200 and response.json()["database"] == "ok"
+        assert len(connections) == 2 and connections[1].closed
+
+
+def test_ready_has_a_deadline_and_shares_a_blocked_database_probe(monkeypatch, caplog):
+    from app.api import health
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=2)
+    probe_app = FastAPI()
+    probe_app.include_router(health.router, prefix="/api")
+    attempts = []
+    returned_connection = Event()
+
+    class ProbeSession(Session):
+        def close(self):
+            super().close()
+            returned_connection.set()
+
+    def new_session():
+        attempts.append(1)
+        return ProbeSession(engine)
+
+    monkeypatch.setattr(health, "SessionLocal", new_session)
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(health, "_READY_DEADLINE_SECONDS", 0.1)
+    try:
+        with TestClient(probe_app) as client:
+            with engine.connect():
+                start = perf_counter()
+                response = client.get("/api/ready")
+                assert perf_counter() - start < 1.0
+                assert response.status_code == 503
+                assert response.headers["cache-control"] == "no-store"
+                assert client.get("/api/ready").status_code == 503
+                assert client.get("/api/health").status_code == 200
+                assert len(attempts) == 1
+                assert caplog.text.count("Readiness probe deadline exceeded") == 1
+            assert returned_connection.wait(timeout=1)
+            response = client.get("/api/ready")
+            assert response.status_code == 200 and response.json()["database"] == "ok"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("blocked_queries", [1, 2])
+def test_ready_rechecks_an_overdue_driver_call_with_bounded_parallelism(monkeypatch, blocked_queries):
+    from app.api import health
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=QueuePool, pool_size=3, max_overflow=0)
+    release_queries = Event()
+    started = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def pause_queries(*_args):
+        started.append(1)
+        if len(started) <= blocked_queries:
+            release_queries.wait(timeout=5)
+
+    probe_app = FastAPI()
+    probe_app.include_router(health.router, prefix="/api")
+    monkeypatch.setattr(health, "SessionLocal", lambda: Session(engine))
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(health, "_READY_DEADLINE_SECONDS", 0.2)
+    try:
+        with TestClient(probe_app) as client:
+            try:
+                assert client.get("/api/ready").status_code == 503
+                assert len(started) == 1
+                monkeypatch.setattr(health, "_READY_RECHECK_SECONDS", 0)
+                expected = 200 if blocked_queries == 1 else 503
+                assert client.get("/api/ready").status_code == expected
+                if blocked_queries == 2:
+                    assert client.get("/api/ready").status_code == 503
+                assert len(started) == 2
+            finally:
+                release_queries.set()
+    finally:
+        engine.dispose()
 
 
 def test_closed_idle_connection_is_replaced_before_business_query():

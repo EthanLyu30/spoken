@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -46,6 +46,7 @@ def test_retest_freezes_both_tabs_persists_each_rating_once_and_skips_deleted_it
         responses = list(workers.map(lambda _: client.patch(rate, json={"rating": "forgot"}), range(3)))
     assert [item.status_code for item in responses] == [200] * 3
     assert all(item.json()["forgot"] == 1 for item in responses)
+    assert all(item.json()["confirmed_rating"] == "forgot" for item in responses)
     assert client.patch(rate, json={"rating": "familiar"}).status_code == 409
 
     assert client.delete(f"/api/words/{sentence['id']}").status_code == 204
@@ -57,7 +58,7 @@ def test_retest_freezes_both_tabs_persists_each_rating_once_and_skips_deleted_it
     assert item["word"]["scenario_id"] == "negotiation"
     end = client.patch(f"{path}/{resumed['id']}/items/{item['position']}", json={"rating": "uncertain"}).json()
     assert end["next_item"] is None and end["uncertain"] == 1 and end["forgot"] == 1
-    assert client.get(path).json()["round"] == end
+    assert client.get(path).json()["round"] == {**end, "confirmed_rating": None}
     with SessionLocal() as db:
         assert db.get(WordEntry, extra["id"]).last_reviewed is None
         assert db.get(WordEntry, term["id"]).mastered is False
@@ -92,7 +93,7 @@ def test_retest_preserves_same_text_rows_and_is_claimed_with_the_guest_word_bag(
     account = client.post("/api/auth/register", json={"email": f"{device}@example.test", "password": "retest-login-password"})
     assert account.status_code == 201
     authenticated = {"Authorization": f"Bearer {account.json()['token']}"}
-    assert client.get(route, headers=authenticated).json()["round"] == after
+    assert client.get(route, headers=authenticated).json()["round"] == {**after, "confirmed_rating": None}
     assert client.get(route).json()["round"] is None
     assert client.patch(rating_url, json={"rating": "familiar"}).status_code == 404
 
@@ -123,6 +124,199 @@ def test_duplicate_ordinary_receipts_from_other_tabs_cannot_overwrite_a_newer_re
         events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
             LearningEvent.event_type == "word_reviewed")).all()
         assert len(events) == 2
+
+
+def test_reinforcement_resumes_after_assessment_and_preserves_original_review():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    other_tab = TestClient(app, headers={"X-Client-Id": owner})
+    stranger = TestClient(app, headers={"X-Client-Id": uuid4().hex})
+    for term in ("quotation", "itinerary", "invoice", "delivery"):
+        assert client.post("/api/words", json={"text": term, "meaning": "释义", "example": term}).is_success
+
+    route = "/api/words/retest"
+    round_state = client.post(route, json={"spaced": True}).json()
+    assert round_state["next_item"]["phase"] == "assessment"
+    rating_route = f"{route}/{round_state['id']}/items"
+    missed_positions = set()
+    for expected_count in (1, 2):
+        item = round_state["next_item"]
+        missed_positions.add(item["position"])
+        missed = client.patch(f"{rating_route}/{item['position']}", json={"rating": "forgot", "followup": True, "spaced": True})
+        assert missed.is_success
+        round_state = missed.json()
+        assert round_state["next_item"]["phase"] == "assessment"
+        assert round_state["reinforcement_remaining"] == expected_count
+        assert client.patch(f"{rating_route}/{item['position']}", json={"rating": "reinforced", "spaced": True}).status_code == 409
+
+    intervening = round_state["next_item"]
+    rating = client.patch(f"{rating_route}/{intervening['position']}", json={"rating": "familiar", "spaced": True})
+    assert rating.is_success
+    round_state = rating.json()
+    assert client.delete(f"/api/words/{intervening['word']['id']}").status_code == 204
+    position = round_state["next_item"]["position"]
+    finished = client.patch(f"{rating_route}/{position}", json={"rating": "uncertain", "spaced": True}).json()
+    assert finished["next_item"]["phase"] == "reinforcement"
+    assert (finished["forgot"], finished["uncertain"], finished["reinforcement_remaining"]) == (2, 1, 2)
+    assert finished["reinforcement_deferred"] == 0
+    persisted = {**finished, "confirmed_rating": None}
+    assert other_tab.get(route, params={"spaced": "true"}).json()["round"] == persisted
+    assert other_tab.post(route, json={"replace_id": finished["id"], "spaced": True}).json() == persisted
+
+    first_position = finished["next_item"]["position"]
+    assert first_position in missed_positions
+    second_position, = missed_positions - {first_position}
+    assert stranger.patch(f"{rating_route}/{first_position}", json={"rating": "reinforced", "spaced": True}).status_code == 404
+    assert client.patch(f"{rating_route}/{second_position}", json={"rating": "reinforced", "spaced": True}).status_code == 409
+    word_state = client.get("/api/words").json()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(lambda _: client.patch(f"{rating_route}/{first_position}",
+                                                            json={"rating": "reinforced", "spaced": True}), range(2)))
+    assert [response.status_code for response in responses] == [200, 200]
+    remaining = responses[0].json()
+    assert responses[1].json() == remaining
+    assert remaining["next_item"]["position"] == second_position
+    assert remaining["reinforcement_remaining"] == 1
+    assert remaining["confirmed_rating"] == "reinforced"
+    assert other_tab.get(route, params={"spaced": "true"}).json()["round"] == {**remaining, "confirmed_rating": None}
+
+    complete = client.patch(f"{rating_route}/{second_position}", json={"rating": "reinforced", "spaced": True}).json()
+    assert complete["next_item"] is None
+    assert (complete["forgot"], complete["uncertain"], complete["reinforcement_remaining"]) == (2, 1, 0)
+    duplicate = client.patch(f"{rating_route}/{first_position}", json={"rating": "forgot", "followup": True, "spaced": True})
+    assert duplicate.json() == {**complete, "confirmed_rating": "forgot"}
+    assert client.get("/api/words").json() == word_state
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_reviewed")).all()
+        assert len(events) == 4
+
+
+def test_legacy_client_completes_assessment_without_consuming_modern_reinforcement():
+    client = TestClient(app, headers={"X-Client-Id": uuid4().hex})
+    for term in ("quotation", "itinerary", "invoice"):
+        assert client.post("/api/words", json={"text": term, "meaning": "释义", "example": term}).is_success
+
+    route = "/api/words/retest"
+    started = client.post(route, json={}).json()
+    rating_route = f"{route}/{started['id']}/items"
+    first_position = started["next_item"]["position"]
+    missed = client.patch(f"{rating_route}/{first_position}",
+                          json={"rating": "forgot", "followup": True, "spaced": True}).json()
+    second_position = missed["next_item"]["position"]
+    second = client.patch(f"{rating_route}/{second_position}", json={"rating": "familiar"}).json()
+    last_position = second["next_item"]["position"]
+
+    last = client.patch(f"{rating_route}/{last_position}", json={"rating": "familiar"})
+    assert last.status_code == 200
+    assert last.json()["next_item"] is None
+    assert (last.json()["familiar"], last.json()["forgot"]) == (2, 1)
+    assert client.get(route).json()["round"]["next_item"] is None
+    assert client.post(route, json={}).json()["next_item"] is None
+    duplicate = client.patch(f"{rating_route}/{first_position}", json={"rating": "forgot"})
+    assert duplicate.status_code == 200
+    assert duplicate.json()["next_item"] is None
+
+    blocked = client.post(route, json={"replace_id": started["id"]})
+    assert blocked.status_code == 422
+    assert "刷新" in blocked.json()["detail"]
+
+    modern = client.get(route, params={"spaced": "true"}).json()["round"]
+    assert modern["next_item"]["phase"] == "reinforcement"
+    assert modern["next_item"]["position"] == first_position
+    continued = client.post(route, json={"replace_id": started["id"], "spaced": True})
+    assert continued.status_code == 200
+    assert continued.json() == modern
+    done = client.patch(f"{rating_route}/{first_position}", json={"rating": "reinforced", "spaced": True})
+    assert done.status_code == 200
+    assert done.json()["next_item"] is None
+    assert done.json()["confirmed_rating"] == "reinforced"
+    assert client.post(route, json={"replace_id": started["id"]}).json()["id"] != started["id"]
+
+
+def test_retest_defers_forgotten_items_without_two_later_ratings():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    for term in ("quotation", "itinerary", "invoice", "delivery", "transit"):
+        assert client.post("/api/words", json={"text": term, "meaning": "释义", "example": term}).is_success
+
+    route = "/api/words/retest"
+    started = client.post(route, json={"spaced": True}).json()
+    rating_route = f"{route}/{started['id']}/items"
+    rating = {"rating": "familiar", "spaced": True}
+    first_position = started["next_item"]["position"]
+    earlier = client.patch(f"{rating_route}/{first_position}", json=rating).json()
+    forgotten_item = earlier["next_item"]
+    forgotten_route = f"{rating_route}/{forgotten_item['position']}"
+    missed = client.patch(forgotten_route, json={"rating": "forgot", "followup": True, "spaced": True})
+    assert missed.is_success
+    later = missed.json()["next_item"]
+    reviewed = client.patch(f"{rating_route}/{later['position']}", json=rating).json()
+    assert client.patch(f"{rating_route}/{later['position']}", json=rating).json() == reviewed
+    unavailable = reviewed["next_item"]
+    skipped = client.patch(f"{rating_route}/{unavailable['position']}", json={"rating": "unavailable", "spaced": True}).json()
+    deleted = skipped["next_item"]
+    assert client.delete(f"/api/words/{deleted['word']['id']}").status_code == 204
+    complete = client.get(route, params={"spaced": "true"}).json()["round"]
+    deleted_noop = client.patch(f"{rating_route}/{deleted['position']}", json=rating)
+    assert deleted_noop.is_success
+    assert deleted_noop.json()["confirmed_rating"] is None
+    assert deleted_noop.json() == complete
+    assert complete["next_item"] is None
+    assert (complete["forgot"], complete["skipped"]) == (1, 2)
+    assert (complete["reinforcement_remaining"], complete["reinforcement_deferred"]) == (0, 1)
+    assert client.patch(forgotten_route, json={"rating": "reinforced", "spaced": True}).status_code == 409
+    assert client.get(route, params={"spaced": "true"}).json()["round"] == complete
+    forgotten = next(word for word in client.get("/api/words").json() if word["id"] == forgotten_item["word"]["id"])
+    due_at = datetime.fromisoformat(forgotten["due_at"])
+    assert due_at - datetime.fromisoformat(forgotten["last_reviewed"]) == timedelta(minutes=30)
+    assert all(word["id"] != forgotten["id"] for word in client.get("/api/words/due").json())
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_reviewed")).all()
+        assert len(events) == 3
+
+
+def test_spaced_retest_familiar_keeps_existing_box_even_when_due():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    saved = client.post("/api/words", json={"text": "quotation", "meaning": "释义", "example": "quotation"}).json()
+    with SessionLocal() as db:
+        word = db.get(WordEntry, saved["id"])
+        word.box = 2
+        word.due_at = datetime(2020, 1, 1)
+        db.commit()
+
+    route = "/api/words/retest"
+    started = client.post(route, json={}).json()
+    position = started["next_item"]["position"]
+    graded = client.patch(f"{route}/{started['id']}/items/{position}", json={"rating": "familiar", "spaced": True})
+    assert graded.is_success
+    current, = client.get("/api/words").json()
+    assert (current["box"], current["familiarity"]) == (2, "familiar")
+    assert datetime.fromisoformat(current["due_at"]) - datetime.fromisoformat(current["last_reviewed"]) == timedelta(days=2)
+
+
+def test_unavailable_retest_prompt_skips_without_reviewing_word():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    created = client.post("/api/words", json={"text": "quotation"}).json()
+    original = client.post(f"/api/words/{created['id']}/review", json={"remembered": True}).json()
+    route = "/api/words/retest"
+    started = client.post(route, json={}).json()
+    rate = f"{route}/{started['id']}/items/{started['next_item']['position']}"
+    skipped = client.patch(rate, json={"rating": "unavailable"})
+    assert skipped.is_success
+    complete = skipped.json()
+    assert complete["next_item"] is None
+    assert (complete["familiar"], complete["uncertain"], complete["forgot"], complete["skipped"]) == (0, 0, 0, 1)
+    assert client.patch(rate, json={"rating": "unavailable"}).json() == complete
+    assert client.patch(rate, json={"rating": "familiar"}).status_code == 409
+    assert client.get("/api/words").json() == [original]
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_reviewed")).all()
+        assert len(events) == 1
 
 
 @pytest.mark.skipif(engine.dialect.name != "postgresql", reason="requires PostgreSQL read-committed snapshots")

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -24,3 +24,5 @@ class WordRetestItem(Base):
     word_created_at: Mapped[datetime] = mapped_column(DateTime)
     kind: Mapped[str] = mapped_column(String(16))
     rating: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reinforcement_order: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reinforced: Mapped[bool] = mapped_column(server_default=false())

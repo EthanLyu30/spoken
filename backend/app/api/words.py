@@ -75,9 +75,10 @@ def list_due_words(
 
 
 @router.get("/words/retest", response_model=RetestState)
-def retest_state(response: Response, db: Session = Depends(get_db), owner: str = Depends(get_client_id)) -> RetestState:
+def retest_state(response: Response, spaced: bool = False, db: Session = Depends(get_db),
+                 owner: str = Depends(get_client_id)) -> RetestState:
     response.headers["Cache-Control"] = "private, no-store"
-    return word_retest.read(db, owner)
+    return word_retest.read(db, owner, spaced=spaced)
 
 
 @router.post("/words/retest", response_model=RetestRound)
@@ -93,7 +94,8 @@ def start_retest(body: StartRetest, db: Session = Depends(get_db), owner: str = 
 def rate_retest(retest_id: str, position: int, body: RetestRating, db: Session = Depends(get_db),
                 owner: str = Depends(get_client_id), timezone: str = Depends(get_timezone)) -> RetestRound:
     try:
-        return word_retest.rate(db, owner, retest_id, position, body.rating, timezone)
+        return word_retest.rate(db, owner, retest_id, position, body.rating, timezone,
+                               followup=body.followup, spaced=body.spaced)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
@@ -180,7 +182,7 @@ async def check_translation(word_id: int, payload: WordTranslation, response: Re
     try:
         grade = await repo.grade_translation(meaning[:1200], reference, answer, client)
     except (DeepSeekError, ValidationError, JSONDecodeError) as exc:
-        raise HTTPException(503, "暂时无法检查改写，可以查看参考后自行判断。") from exc
+        raise HTTPException(503, "暂时无法检查答案，请稍后重试。") from exc
     if repo.get_word(db, owner, word_id, created_at=created_at) is None:
         raise HTTPException(404, "Word not found")
     return grade
@@ -216,6 +218,7 @@ def review_word(
         return Word.model_validate(repo.review_word_by_id(
             db, client_id, word_id, payload.remembered, timezone,
             payload.client_request_id, uncertain=payload.uncertain, created_at=payload.created_at,
+            activity=payload.activity,
         ))
     except repo.WordChanged as exc:
         raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
