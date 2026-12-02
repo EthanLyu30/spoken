@@ -144,6 +144,38 @@ it("does not treat failed whole-reply audio as a successful voice turn", async (
   await expect(callbacks.reply("A coffee.", new ArrayBuffer(2), () => {}, new AbortController().signal)).rejects.toThrow("语音播放失败");
 });
 
+it("saves both learner turns when the first spoken reply breaks and the next reply is pending", async () => {
+  mocks.createSpeechQueue.mockReturnValue({ started: Promise.resolve(), feed: vi.fn(), end: async () => {}, stop: vi.fn() });
+  mocks.streamChat.mockImplementationOnce(async (_id, _history, onText) => {
+    onText("Half a reply");
+    throw new Error("Stream interrupted");
+  });
+  let completeReply!: (text: string) => void;
+  mocks.streamChat.mockImplementationOnce(() => new Promise<string>(resolve => { completeReply = resolve; }));
+  const user = userEvent.setup();
+  const view = render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }} initialEntries={["/practice/cafe"]}><Routes><Route path="/practice/:scenarioId" element={<Conversation />} /></Routes></MemoryRouter>);
+  await screen.findByText("Hello");
+  await user.click(screen.getByRole("button", { name: "开始语音对话" }));
+  await waitFor(() => expect(mocks.startVoiceCall).toHaveBeenCalledOnce());
+  const callbacks = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  const reply = (text: string) => callbacks.reply(text, new ArrayBuffer(2), () => {}, new AbortController().signal);
+  await act(async () => { await expect(reply("I'd like a latte.")).rejects.toThrow("Stream interrupted"); });
+  let pending!: ReturnType<typeof reply>;
+  act(() => { pending = reply("With oat milk, please."); });
+  expect(screen.getByText("With oat milk, please.")).toBeVisible();
+
+  view.unmount();
+  const transcript = [
+    { role: "assistant", content: "Hello" },
+    { role: "user", content: "I'd like a latte." },
+    { role: "user", content: "With oat milk, please." },
+  ];
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledWith(expect.objectContaining({ messages: transcript })));
+  expect(mocks.streamChat.mock.calls[1][1]).toEqual(transcript);
+  completeReply("Here you go.");
+  await expect(pending).resolves.toBe("cancelled");
+});
+
 it("recovers an interrupted stream through the plain endpoint and speaks only the completed reply", async () => {
   const user = userEvent.setup();
   mocks.streamChat.mockImplementationOnce(async (_id, _history, onText) => {

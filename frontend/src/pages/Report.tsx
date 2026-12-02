@@ -111,6 +111,8 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
   const [savedRecord, setSavedRecord] = useState(() => storedDetail && {
     id: storedDetail.id, createdAt: storedDetail.created_at, corrections: storedDetail.corrections ?? [],
   });
+  const savedRecordHref = savedRecord?.id && savedRecord.createdAt
+    ? `/session/${savedRecord.id}${recordCreationQuery(savedRecord.createdAt)}` : null;
   const [attempt, setAttempt] = useState(0);
   // phrase index -> saved word id, so the chip can toggle collect / un-collect.
   const words = useWords((s) => s.words);
@@ -255,8 +257,9 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
             <p role="alert" className="font-semibold text-ink">
               {error}
             </p>
-            {saved && <Link to={savedRecord ? `/session/${savedRecord.id}${recordCreationQuery(savedRecord.createdAt)}` : "/progress"}
-              className="font-semibold text-coral-deep">对话已保存为未评分 · 查看记录</Link>}
+            {saved && <Link to={savedRecordHref ?? "/progress"} className="font-semibold text-coral-deep">
+              对话和错句标记已保存为未评分 · {savedRecordHref ? "查看记录" : "查看历史"}
+            </Link>}
             <div className="flex gap-3">
               <Button onClick={() => setAttempt((value) => value + 1)}>
                 重试生成

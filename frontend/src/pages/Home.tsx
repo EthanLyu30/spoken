@@ -82,7 +82,7 @@ export default function Home() {
                 </div>
               </div>
             </div>
-            <PracticeCheckIn key={`${owner ?? "guest"}:${generation}`} streakDays={stats?.streak_days} rewards={rewards} action={rewardAction} onClaim={claimReward} />
+            <PracticeCheckIn key={`${owner ?? "guest"}:${generation}`} rewards={rewards} action={rewardAction} onClaim={claimReward} />
           </div>
         </section>
         <div className="mx-auto home-content">

@@ -18,7 +18,7 @@ function RewardFeedback({ rewards: { error, notice, refresh } }: { rewards: Rewa
   return notice ? <p className="home-reward-message" role="status">{notice}</p> : null;
 }
 
-function PracticeDayCalendar({ days }: { days?: number }) {
+function CheckInCalendar({ days }: { days?: number }) {
   const [count, setCount] = useState({ reported: days, lastKnown: days, previous: undefined as number | undefined });
   // A refresh can temporarily clear the count. Compare the next result to the last known value.
   if (days !== count.reported) {
@@ -31,9 +31,9 @@ function PracticeDayCalendar({ days }: { days?: number }) {
 
   const label = String(days ?? "—");
   const previous = count.previous?.toString();
-  return <p className="home-practice-days">
+  return <p className="home-checkin-days">
     <span className="sr-only" role="status" aria-atomic="true">
-      连续练习 <span>{label}</span> 天
+      连续签到 <span>{label}</span> 天
     </span>
     <span key={label} className="home-calendar-leaves" style={{ "--day-digits": label.length } as CSSProperties} aria-hidden="true">
       {Array.from(label, (digit, index) => {
@@ -54,20 +54,19 @@ function PracticeDayCalendar({ days }: { days?: number }) {
   </p>;
 }
 
-export function PracticeCheckIn({ streakDays, rewards, action, onClaim }: HomeRewardsProps & { streakDays?: number }) {
+export function PracticeCheckIn({ rewards, action, onClaim }: HomeRewardsProps) {
   const { wallet, pending } = rewards;
   return <section className="home-checkin" aria-labelledby="home-checkin-title">
     <h2 id="home-checkin-title"><CalendarCheck aria-hidden="true" />每日签到</h2>
-    <div className="home-practice-streak">
-      <p aria-hidden="true">连续练习</p>
-      <PracticeDayCalendar days={streakDays} />
+    <div className="home-checkin-calendar">
+      <p className="home-checkin-calendar-label"><span aria-hidden="true">连续签到</span><small>北京时间</small></p>
+      <CheckInCalendar days={wallet?.streak} />
     </div>
     <button type="button" className="home-checkin-action" disabled={!wallet || wallet.checked_in || pending}
       data-checked={wallet?.checked_in || undefined} onClick={() => onClaim("checkin")}>
       {wallet?.checked_in ? <><Check aria-hidden="true" /> 今日已签到</>
         : wallet ? `签到 +${wallet.checkin_coins} 金币` : "签到"}
     </button>
-    {wallet && <p className="home-checkin-streak">连续签到 <strong>{wallet.streak}</strong> 天 <small>北京时间</small></p>}
     {!wallet && !rewards.error && <p className="home-reward-message" role="status">正在读取签到…</p>}
     {(action !== "goal" || !wallet) && <RewardFeedback rewards={rewards} />}
   </section>;

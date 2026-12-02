@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { savePractice, reviewWord, postSession } from "./api";
+import { getWordRetest, savePractice, reviewWord, postSession, rateWordRetest, startWordRetest } from "./api";
 afterEach(() => vi.unstubAllGlobals());
 it("uses keepalive only for an explicitly exiting session within the UTF-8 byte budget", async () => {
   const calls: RequestInit[] = [];
@@ -45,4 +45,55 @@ it("sends the original word timestamp with its full precision and rating receipt
   expect(JSON.parse(String(fetcher.mock.calls[0][1].body))).toEqual({
     remembered: false, uncertain: true, client_request_id: "word-rating", created_at: createdAt,
   });
+});
+
+it("sends the activity only for an explicitly scoped word review", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+
+  await reviewWord(1, true, undefined, "learn-once", undefined, "learn");
+  await reviewWord(1, false, undefined, "due-once", undefined, "due");
+  await reviewWord(1, "uncertain", undefined, "early-once", undefined, "early");
+  await reviewWord(1, true);
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { remembered: true, client_request_id: "learn-once", activity: "learn" },
+    { remembered: false, client_request_id: "due-once", activity: "due" },
+    { remembered: false, uncertain: true, client_request_id: "early-once", activity: "early" },
+    { remembered: true },
+  ]);
+});
+
+it("opts into spaced retests while queuing reinforcement only for forgotten assessments", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+
+  await rateWordRetest("round", 0, "familiar");
+  await rateWordRetest("round", 1, "uncertain");
+  await rateWordRetest("round", 2, "forgot");
+  await rateWordRetest("round", 3, "unavailable");
+  await rateWordRetest("round", 2, "reinforced");
+
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { rating: "familiar", spaced: true },
+    { rating: "uncertain", spaced: true },
+    { rating: "forgot", followup: true, spaced: true },
+    { rating: "unavailable", spaced: true },
+    { rating: "reinforced", spaced: true },
+  ]);
+});
+
+
+it("opts into reinforcement when reading or starting a retest", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+
+  await getWordRetest();
+  await startWordRetest(true, "finished-round");
+
+  const [[readUrl, readInit], [startUrl, startInit]] = fetcher.mock.calls;
+  expect(readUrl).toMatch(/\/api\/words\/retest\?spaced=true$/);
+  expect(readInit.cache).toBe("no-store");
+  expect(startUrl).toMatch(/\/api\/words\/retest$/);
+  expect(startInit.method).toBe("POST");
+  expect(JSON.parse(String(startInit.body))).toEqual({ include_scene: true, replace_id: "finished-round", spaced: true });
 });

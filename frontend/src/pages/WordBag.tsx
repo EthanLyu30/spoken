@@ -234,12 +234,13 @@ function WordBagContent() {
   const learned = eligible.filter(word => familiarityOf(word) !== "new").sort((a, b) => dueTime(a) - dueTime(b) || a.id - b.id);
   const now = Date.now();
   const due = learned.filter(word => !word.mastered && dueTime(word) <= now);
+  const early = learned.filter(word => familiarityOf(word) !== "forgot" || dueTime(word) <= now);
   const nextDue = learned.find(word => !word.mastered && dueTime(word) > now);
-  const modeCandidates = newWords.length ? newWords : due.length ? due : learned;
+  const modeCandidates = newWords.length ? newWords : due.length ? due : early;
   const mode = preferredMode ?? (["translate", "cloze"] as const).find(option =>
     modeCandidates.some(word => reviewModeForWord(word, option) === option)) ?? "flip";
   const recallCount = mode === "flip" ? 0 : eligible.filter(word => reviewModeForWord(word, mode) === "flip").length;
-  const chooseEarly = due.length === 0 && learned.length > 0;
+  const chooseEarly = due.length === 0 && early.length > 0;
 
   function startRound(pool: Word[], kind: "learn" | "due" | "early") {
     if (!pool.length) return;
@@ -271,7 +272,7 @@ function WordBagContent() {
         </header>
         {retesting ? <WordRetest onClose={closeRetest} onFocus={closeRetest} /> : deck && <WordReviewDeck
           deck={deck.words} mode={deck.mode} activity={deck.kind === "learn" ? "learn" : "review"}
-          review={reviewWordId} onDone={closeDeck} />}
+          review={(word, choice, intentId) => reviewWordId(word, choice, intentId, deck.kind)} onDone={closeDeck} />}
       </main>
       <BottomNav />
     </div>;
@@ -302,7 +303,7 @@ function WordBagContent() {
               </div>}
               {!due.length && nextDue && <ReviewDue word={nextDue} />}
               {(fetchedOnce || hasCache) && <div className="wordbag-plan-links">
-                {chooseEarly && <button type="button" className="ui-link" onClick={() => startRound(learned, "early")}>提前复习 {learned.length}</button>}
+                {chooseEarly && <button type="button" className="ui-link" onClick={() => startRound(early, "early")}>提前复习 {early.length}</button>}
                 <button type="button" className="ui-link" onClick={() => setRetesting(true)}><RotateCcw size={15} aria-hidden="true" /> 重测已有收藏</button>
               </div>}
             </section>
@@ -358,7 +359,7 @@ function WordBagContent() {
                 <button type="button" className="ui-link" onClick={() => showSavedWord(addNotice.word)}>查看收藏</button>
               </div>}
             </form>
-            {recallCount > 0 && <p className="wordbag-mode-note">本组有 {recallCount} 条会用翻卡回忆。</p>}
+            {recallCount > 0 && <p className="wordbag-mode-note">本组有 {recallCount} 条可翻卡回忆，暂不定级。</p>}
             {topic && topics.includes(topic) && <TopicGroupEditor key={`${topic}:${managedTopic}`}
               source={topic} topics={topics} expanded={managedTopic === topic} removable={removableTopics.has(topic)}
               count={topicCounts.get(topic) ?? 0} onSaved={(target, count, removed) => {

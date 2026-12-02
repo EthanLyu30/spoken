@@ -1588,8 +1588,9 @@ export function getDueWords(kind?: string, signal?: AbortSignal): Promise<Word[]
   return request<Word[]>(`/api/words/due${q}`, { signal });
 }
 
-/** Record an SRS review: remembered pushes the next review out, forgot resets it. */
 export type ReviewChoice = boolean | "uncertain";
+export type WordReviewActivity = "learn" | "due" | "early";
+export type WordRetestRating = "familiar" | "uncertain" | "forgot" | "unavailable" | "reinforced";
 
 export interface WordRetestRound {
   id: string;
@@ -1599,7 +1600,10 @@ export interface WordRetestRound {
   uncertain: number;
   forgot: number;
   skipped: number;
-  next_item: { position: number; word: Word } | null;
+  reinforcement_remaining?: number;
+  reinforcement_deferred?: number;
+  confirmed_rating?: WordRetestRating | null;
+  next_item: { position: number; word: Word; phase?: "assessment" | "reinforcement" } | null;
 }
 
 export interface WordRetestState {
@@ -1610,26 +1614,26 @@ export interface WordRetestState {
 }
 
 export function getWordRetest(signal?: AbortSignal): Promise<WordRetestState> {
-  return request("/api/words/retest", { signal, cache: "no-store" });
+  return request("/api/words/retest?spaced=true", { signal, cache: "no-store" });
 }
 
 export function startWordRetest(includeScene: boolean, replaceId?: string): Promise<WordRetestRound> {
   return request("/api/words/retest", {
-    method: "POST", body: JSON.stringify({ include_scene: includeScene, replace_id: replaceId }),
+    method: "POST", body: JSON.stringify({ include_scene: includeScene, replace_id: replaceId, spaced: true }),
   });
 }
 
-export function rateWordRetest(id: string, position: number, choice: ReviewChoice): Promise<WordRetestRound> {
-  const rating = choice === "uncertain" ? "uncertain" : choice ? "familiar" : "forgot";
+export function rateWordRetest(id: string, position: number, rating: WordRetestRating): Promise<WordRetestRound> {
   return request(`/api/words/retest/${encodeURIComponent(id)}/items/${position}`, {
-    method: "PATCH", body: JSON.stringify({ rating }),
+    method: "PATCH", body: JSON.stringify({ rating, spaced: true, followup: rating === "forgot" ? true : undefined }),
   });
 }
 
-export function reviewWord(id: number, choice: ReviewChoice, signal?: AbortSignal, clientRequestId?: string, createdAt?: string): Promise<Word> {
+export function reviewWord(id: number, choice: ReviewChoice, signal?: AbortSignal, clientRequestId?: string,
+  createdAt?: string, activity?: WordReviewActivity): Promise<Word> {
   return request<Word>(`/api/words/${id}/review`, {
     method: "POST",
-    body: JSON.stringify({ remembered: choice === true, client_request_id: clientRequestId, created_at: createdAt,
+    body: JSON.stringify({ remembered: choice === true, client_request_id: clientRequestId, created_at: createdAt, activity,
       ...(choice === "uncertain" ? { uncertain: true } : {}) }),
     signal,
   });

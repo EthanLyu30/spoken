@@ -6,7 +6,8 @@ import { resilientStorage } from "../lib/resilientStorage";
 import {
   deleteWord, deleteWordTopic, fillWordDefinition, getWords, getWordTopics, patchWord, patchWordTopic,
   patchWordDefinition, patchWordTopicGroup, postWord, postWordTopic, rateWordRetest, reviewWord,
-  type ReviewChoice, type Word, type WordCreate, type WordDefinitionEdit, type WordRetestRound,
+  type ReviewChoice, type Word, type WordCreate, type WordDefinitionEdit, type WordRetestRating, type WordRetestRound,
+  type WordReviewActivity,
 } from "../lib/api";
 let tempSeq = -1;
 let ownerGeneration = 0;
@@ -40,6 +41,7 @@ type ReviewIntent = WordIdentity & {
   remembered: ReviewChoice;
   key: string;
   order: number;
+  activity?: WordReviewActivity;
 };
 type ReviewScope = { owner: string; generation: number; auth: number };
 type ReviewReceipt = { intent: ReviewIntent; scope: ReviewScope };
@@ -66,6 +68,128 @@ function scopeIsCurrent(scope: ReviewScope): boolean {
 function assertReviewScope(scope: ReviewScope) {
   if (!scopeIsCurrent(scope)) throw new DOMException("Owner changed", "AbortError");
 }
+type RetestAction = WordRetestRating | "second_attempt";
+const retestStoragePrefix = (owner: string) => `spoken-word-retest:${encodeURIComponent(owner)}:`;
+const retestStorageKey = (owner: string, word: WordIdentity, roundId: string, position: number, phase: "assessment" | "reinforcement") =>
+  retestStoragePrefix(owner) + JSON.stringify([roundId, position, phase, word.id, word.created_at]);
+export type RetestFeedback = { title: string; detail: string; reference: string };
+type RetestCorrectionTarget = { roundId: string; position: number; word: Pick<WordIdentity, "id" | "created_at">; rating?: "reinforced" };
+export type RetestCorrection = RetestCorrectionTarget & { word: WordIdentity; confirmed: boolean; feedback?: RetestFeedback };
+const correctionPrefix = (owner: string) => `spoken-word-retest-correction:${encodeURIComponent(owner)}:`;
+const correctionKey = (owner: string, { roundId, position, word, rating }: RetestCorrectionTarget) =>
+  correctionPrefix(owner) + JSON.stringify([roundId, position, word.id, word.created_at, ...(rating ? [rating] : [])]);
+const inFlightRetests = new Map<string, Promise<WordRetestRound>>();
+
+function requireRetestScope(): ReviewScope {
+  const scope = reviewScope();
+  if (!scope) throw new Error("账号还未确认，请刷新后重试。");
+  return scope;
+}
+
+function retestAction(action: string | null | undefined): RetestAction | undefined {
+  if (action === "second_attempt" || action === "familiar" || action === "uncertain" ||
+      action === "forgot" || action === "unavailable" || action === "reinforced") return action;
+}
+
+function clearRetestProgress(key: string, expected: string) {
+  try {
+    if (localStorage.getItem(key) === expected) localStorage.removeItem(key);
+  } catch { /* A later server read can reconcile an acknowledged receipt. */ }
+}
+
+function readRetestCorrectionEntries(owner: string) {
+  const prefix = correctionPrefix(owner);
+  const receipts: { key: string; raw: string; roundId: string; correction?: RetestCorrection }[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (!key?.startsWith(prefix)) continue;
+    const raw = localStorage.getItem(key);
+    if (!raw) continue;
+    try {
+      const entry = JSON.parse(raw) as (Partial<RetestCorrection> & { acknowledged?: true }) | null;
+      if (typeof entry?.roundId !== "string" || typeof entry.position !== "number" ||
+          !Number.isSafeInteger(entry.position) || entry.position < 0 ||
+          typeof entry.word?.id !== "number" || typeof entry.word.created_at !== "string" ||
+          (entry.rating !== undefined && entry.rating !== "reinforced") ||
+          correctionKey(owner, entry as RetestCorrectionTarget) !== key) continue;
+      if (entry.acknowledged === true) {
+        receipts.push({ key, raw, roundId: entry.roundId });
+        continue;
+      }
+      const feedback = entry.feedback;
+      const validFeedback = entry.rating === "reinforced"
+        ? typeof feedback?.title === "string" && typeof feedback.detail === "string" && typeof feedback.reference === "string"
+        : feedback === undefined;
+      if (typeof entry.confirmed === "boolean" && typeof entry.word.text === "string" && validFeedback)
+        receipts.push({ key, raw, roundId: entry.roundId, correction: entry as RetestCorrection });
+    } catch { /* Ignore malformed local progress. */ }
+  }
+  return receipts;
+}
+
+export function captureRetestCorrection() {
+  const scope = requireRetestScope();
+  const before = readRetestCorrectionEntries(scope.owner);
+  return (roundId?: string): RetestCorrection | undefined => {
+    assertReviewScope(scope);
+    for (const entry of before)
+      if (entry.roundId !== roundId) clearRetestProgress(entry.key, entry.raw);
+    return readRetestCorrectionEntries(scope.owner)
+      .flatMap(entry => entry.roundId === roundId && entry.correction ? [entry.correction] : [])
+      .sort((a, b) => a.position - b.position)[0];
+  };
+}
+
+export function acknowledgeRetestCorrection({ roundId, position, word, rating }: RetestCorrectionTarget) {
+  const scope = requireRetestScope();
+  const identity = { roundId, position, word: { id: word.id, created_at: word.created_at }, rating };
+  // Drop the feedback text while guarding against an older tab replaying this card.
+  try { localStorage.setItem(correctionKey(scope.owner, identity), JSON.stringify({ ...identity, acknowledged: true })); }
+  catch { /* Keep the correction available after reload if acknowledgment cannot be stored. */ }
+}
+
+export function isRetestCorrectionAcknowledged(target: RetestCorrectionTarget): boolean {
+  const scope = requireRetestScope();
+  try {
+    const receipt = localStorage.getItem(correctionKey(scope.owner, target));
+    return receipt !== null && JSON.parse(receipt)?.acknowledged === true;
+  } catch { return false; }
+}
+
+export function captureRetestProgress() {
+  const scope = requireRetestScope();
+  const prefix = retestStoragePrefix(scope.owner);
+  const before = new Map<string, string>();
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (!key?.startsWith(prefix)) continue;
+    const value = localStorage.getItem(key);
+    if (value !== null) before.set(key, value);
+  }
+  return (round: WordRetestRound | null): RetestAction | undefined => {
+    assertReviewScope(scope);
+    const item = round?.next_item;
+    const current = round && item ? retestStorageKey(scope.owner, item.word, round.id, item.position, item.phase ?? "assessment") : null;
+    // Only discard receipts that were already present before the authoritative read.
+    for (const [key, value] of before) if (key !== current) clearRetestProgress(key, value);
+    // An in-flight save can clear its receipt after the GET took its snapshot.
+    return current ? retestAction(localStorage.getItem(current) ?? before.get(current)) : undefined;
+  };
+}
+
+function writeRetestProgress<Action extends RetestAction>(key: string, action: Action): Action | WordRetestRating {
+  const existing = retestAction(localStorage.getItem(key));
+  if (existing && existing !== "second_attempt") return existing;
+  const next = action === "familiar" && existing === "second_attempt" ? "uncertain" : action;
+  if (existing !== next) localStorage.setItem(key, next);
+  return next;
+}
+
+export function saveRetestFirstMiss(word: Word, roundId: string, position: number) {
+  const scope = requireRetestScope();
+  writeRetestProgress(retestStorageKey(scope.owner, word, roundId, position, "assessment"), "second_attempt");
+}
+
 const reviewStoragePrefix = (owner: string) => `spoken-word-rating:${encodeURIComponent(owner)}:`;
 const reviewStorageKey = (owner: string, key: string) => reviewStoragePrefix(owner) + encodeURIComponent(key);
 const knownReviewStorageKeys = new Set<string>();
@@ -88,6 +212,7 @@ function readReviewIntents(owner: string): ReviewIntent[] {
           typeof item.created_at === "string" && typeof item.text === "string" &&
           typeof item.key === "string" && reviewStorageKey(owner, item.key) === key &&
           typeof item.order === "number" && Number.isFinite(item.order) &&
+          (item.activity === undefined || item.activity === "learn" || item.activity === "due" || item.activity === "early") &&
           (typeof item.remembered === "boolean" || item.remembered === "uncertain")) {
         knownReviewStorageKeys.add(key);
         intents.push(item as ReviewIntent);
@@ -163,8 +288,8 @@ interface WordsState {
   saveDefinition: (word: Word, changes: WordDefinitionEdit) => Promise<void>;
   remove: (id: number) => void;
   toggleMaster: (id: number) => void;
-  review: (word: Word, remembered: ReviewChoice, intentId: string) => Promise<void>;
-  rateRetest: (word: Word, roundId: string, position: number, choice: ReviewChoice) => Promise<WordRetestRound>;
+  review: (word: Word, remembered: ReviewChoice, intentId: string, activity?: WordReviewActivity) => Promise<void>;
+  rateRetest: (word: WordIdentity, roundId: string, position: number, rating: WordRetestRating, feedback?: RetestFeedback) => Promise<WordRetestRound>;
   setTopic: (id: number, topic: string | null) => Promise<void>;
   editTopic: (source: string, target: string | null) => Promise<number>;
   refreshTopics: (signal?: AbortSignal) => Promise<void>;
@@ -192,14 +317,14 @@ export const useWords = create<WordsState>()(persist((set, get) => {
     for (const intent of intents) {
       assertReviewScope(scope);
       if (requireCachedWord && !liveWord(intent)) throw wordChanged();
-      const { id, key, remembered, created_at } = intent;
+      const { id, key, remembered, created_at, activity } = intent;
       // Another tab may already have acknowledged the same durable receipt.
       if (!readReviewIntents(scope.owner).some(item => item.key === key)) continue;
       // Confirm the older receipt before issuing the next decision. A failed
       // attempt leaves every unsent decision on disk with its original key.
       let row: Word;
       try {
-        row = await reviewWord(id, remembered, undefined, key, created_at);
+        row = await reviewWord(id, remembered, undefined, key, created_at, activity);
         assertReviewScope(scope);
         if (!sameWord(intent, row)) throw wordChanged();
       } catch (error) {
@@ -210,6 +335,11 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       // Another tab may have already advanced the schedule. Confirm the exact
       // receipt, but don't replace the cache from an out-of-date response.
       const acknowledgedHere = removeReviewIntents(scope.owner, item => item.key === key);
+      const masteryEdit = mastery.get(id);
+      const optimisticMastery = masteryEdit && masteryEdit.pending > 0 && sameWord(intent, masteryEdit.row);
+      // Any matching edit is serialized behind this review. Its rollback
+      // should restore the server's new mastery even while its choice is visible.
+      if (acknowledgedHere && optimisticMastery) masteryEdit.confirmed = row.mastered;
       set(s => {
         const confirmedReviewReceipts = new Map(s.confirmedReviewReceipts).set(key, { intent, scope });
         if (confirmedReviewReceipts.size > recentReviewReceiptLimit) {
@@ -218,6 +348,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         }
         return { confirmedReviewReceipts, ...(acknowledgedHere ? { words: s.words.map(word => sameWord(intent, word) ? {
           ...word, box: row.box, due_at: row.due_at, last_reviewed: row.last_reviewed, familiarity: row.familiarity,
+          mastered: optimisticMastery ? word.mastered : row.mastered,
         } : word) } : {}) };
       });
     }
@@ -512,7 +643,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         return updated.length;
       });
     },
-    review: async (word, remembered, intentId) => {
+    review: async (word, remembered, intentId, activity) => {
       if (word.id < 0)
         throw new Error("请等待单词保存后再复习。");
       const scope = reviewScope();
@@ -523,21 +654,32 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       const existing = intents.find(item => item.key === intentId);
       const acknowledged = confirmed && scopeIsCurrent(confirmed.scope) ? confirmed.intent : undefined;
       const prior = existing ?? acknowledged;
-      if (prior && (!sameWord(word, prior) || prior.remembered !== remembered))
-        throw new Error("这次保存的熟悉度和先前选择不同。");
+      if (prior && (!sameWord(word, prior) || prior.remembered !== remembered || prior.activity !== activity))
+        throw new Error("这次保存的复习记录与先前不同。");
       if (acknowledged) return;
       if (!existing) {
         const { id, created_at, text } = word;
         const order = Math.max(Date.now(), (intents.at(-1)?.order ?? 0) + 1);
-        writeReviewIntent(scope.owner, { id, created_at, text, remembered, key: intentId, order });
+        writeReviewIntent(scope.owner, { id, created_at, text, remembered, key: intentId, order, activity });
       }
       await replayReviews(word, scope, intentId);
     },
-    rateRetest: async (word, roundId, position, choice) => {
-      const scope = reviewScope();
-      if (!scope) throw new Error("账号还未确认，请刷新后重试。");
+    rateRetest: async (word, roundId, position, rating, feedback) => {
+      const scope = requireRetestScope();
+      const key = retestStorageKey(scope.owner, word, roundId, position, rating === "reinforced" ? "reinforcement" : "assessment");
+      const requestKey = JSON.stringify([key, scope.generation, scope.auth]);
+      const pending = inFlightRetests.get(requestKey);
+      if (pending) return pending;
+      const action = writeRetestProgress(key, rating);
+      const correction: RetestCorrection | undefined = action === "forgot" || (action === "reinforced" && feedback) ? {
+        roundId, position, word: { id: word.id, created_at: word.created_at, text: word.text }, confirmed: false,
+        ...(action === "reinforced" ? { rating: action, feedback } : {}),
+      } : undefined;
+      const receipt = correction ? correctionKey(scope.owner, correction) : null;
+      const pendingCorrection = correction ? JSON.stringify(correction) : "";
+      if (receipt && !localStorage.getItem(receipt)) localStorage.setItem(receipt, pendingCorrection);
       const earlier = readReviewIntents(scope.owner).filter(intent => sameWord(word, intent));
-      return enqueueReview(word, scope, async () => {
+      const request = enqueueReview(word, scope, async () => {
         try {
           // The retest can contain server-added rows that aren't cached yet.
           await settleReviewIntents(earlier, scope, false);
@@ -548,8 +690,32 @@ export const useWords = create<WordsState>()(persist((set, get) => {
           if (!isWordReviewStale(error)) throw Object.assign(new Error("上一次复习还未确认保存。"), { cause: error });
         }
         assertReviewScope(scope);
-        return rateWordRetest(roundId, position, choice);
+        let result: WordRetestRound;
+        try {
+          result = await rateWordRetest(roundId, position, action);
+        } catch (error) {
+          assertReviewScope(scope);
+          if (receipt && error && typeof error === "object" && "status" in error &&
+              (error.status === 404 || error.status === 409)) {
+            clearRetestProgress(receipt, pendingCorrection);
+            clearRetestProgress(key, action);
+          }
+          throw error;
+        }
+        assertReviewScope(scope);
+        if (receipt && correction && result.confirmed_rating === action) {
+          // Keep a pending receipt after storage failure so reopening can verify again.
+          try {
+            if (localStorage.getItem(receipt) === pendingCorrection)
+              localStorage.setItem(receipt, JSON.stringify({ ...correction, confirmed: true }));
+          } catch { /* The successful response can still show the correction. */ }
+        } else if (receipt) clearRetestProgress(receipt, pendingCorrection);
+        clearRetestProgress(key, action);
+        return result;
       });
+      inFlightRetests.set(requestKey, request);
+      try { return await request; }
+      finally { inFlightRetests.delete(requestKey); }
     },
     reset: () => {
       ownerGeneration++;

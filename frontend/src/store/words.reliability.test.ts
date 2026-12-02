@@ -5,7 +5,7 @@ import { rotateClientId } from "../lib/clientId";
 const api = vi.hoisted(() => ({ getWords: vi.fn(), postWord: vi.fn(), deleteWord: vi.fn(), patchWord: vi.fn(),
   patchWordDefinition: vi.fn(), fillWordDefinition: vi.fn(), reviewWord: vi.fn(), rateWordRetest: vi.fn() }));
 vi.mock("../lib/api", () => api);
-import { useWords } from "./words";
+import { acknowledgeRetestCorrection, captureRetestCorrection, useWords } from "./words";
 const word: Word = { id: 1, text: "hello", meaning: "你好", example: "", scenario_id: "", kind: "word", mastered: false, created_at: "" };
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: Error) => void;
@@ -47,7 +47,7 @@ it("cannot rate the replacement of a mounted card with a recycled id", async () 
   expect(useWords.getState().words).toEqual([current]);
 });
 
-it("retains the newer rating through reload while recovering the older receipt", async () => {
+it("retains each review activity through reload while recovering an older receipt", async () => {
   const shown = { ...word, created_at: "2026-11-25T11:45:10.123456" };
   const recovering = deferred<Word>();
   const original = { ...shown, familiarity: "familiar" as const, box: 1 };
@@ -56,8 +56,8 @@ it("retains the newer rating through reload while recovering the older receipt",
   api.reviewWord.mockRejectedValueOnce(new Error("first response lost"))
     .mockReturnValueOnce(recovering.promise).mockResolvedValueOnce(original).mockResolvedValueOnce(latest);
   useWords.setState({ words: [shown] });
-  await expect(useWords.getState().review(shown, true, "original-rating")).rejects.toThrow("first response lost");
-  const departed = useWords.getState().review(shown, false, "new-rating").catch(() => undefined);
+  await expect(useWords.getState().review(shown, true, "original-rating", "due")).rejects.toThrow("first response lost");
+  const departed = useWords.getState().review(shown, false, "new-rating", "early").catch(() => undefined);
   await flush();
   expect(api.reviewWord.mock.calls.map(call => call[3])).toEqual(["original-rating", "original-rating"]);
   useWords.getState().reset();
@@ -65,9 +65,9 @@ it("retains the newer rating through reload while recovering the older receipt",
   const { useWords: reloadedWords } = await import("./words");
   await reloadedWords.getState().refresh();
   await vi.waitFor(() => expect(reloadedWords.getState().words[0].familiarity).toBe("forgot"));
-  expect(api.reviewWord.mock.calls.map(call => [call[1], call[3], call[4]])).toEqual([
-    [true, "original-rating", shown.created_at], [true, "original-rating", shown.created_at],
-    [true, "original-rating", shown.created_at], [false, "new-rating", shown.created_at],
+  expect(api.reviewWord.mock.calls.map(call => [call[1], call[3], call[4], call[5]])).toEqual([
+    [true, "original-rating", shown.created_at, "due"], [true, "original-rating", shown.created_at, "due"],
+    [true, "original-rating", shown.created_at, "due"], [false, "new-rating", shown.created_at, "early"],
   ]);
   recovering.resolve(original);
   await departed;
@@ -187,6 +187,40 @@ it("returns failed reviews and reuses the same receipt when the response was los
   expect(api.reviewWord.mock.calls[1][3]).toBe(key);
   expect(useWords.getState().words[0].box).toBe(1);
 });
+
+it("updates cached mastery when a spaced review demotes a mastered word", async () => {
+  const mastered = { ...word, mastered: true };
+  api.reviewWord.mockResolvedValue({ ...mastered, mastered: false, familiarity: "forgot" });
+  useWords.setState({ words: [mastered] });
+
+  await useWords.getState().review(mastered, false, "demote-mastered", "early");
+
+  expect(useWords.getState().words[0]).toMatchObject({ mastered: false, familiarity: "forgot" });
+});
+
+it("keeps newer optimistic mastery visible and rolls back to the review result on failure", async () => {
+  const reviewed = deferred<Word>();
+  const firstToggle = deferred<Word>();
+  const latestToggle = deferred<Word>();
+  const mastered = { ...word, mastered: true };
+  api.reviewWord.mockReturnValue(reviewed.promise);
+  api.patchWord.mockReturnValueOnce(firstToggle.promise).mockReturnValueOnce(latestToggle.promise);
+  useWords.setState({ words: [mastered] });
+
+  const review = useWords.getState().review(mastered, false, "demote-before-toggle", "early");
+  useWords.getState().toggleMaster(word.id);
+  useWords.getState().toggleMaster(word.id);
+  expect(useWords.getState().words[0].mastered).toBe(true);
+
+  reviewed.resolve({ ...mastered, mastered: false, familiarity: "forgot" });
+  await review;
+  expect(useWords.getState().words[0]).toMatchObject({ mastered: true, familiarity: "forgot" });
+  firstToggle.reject(new Error("offline"));
+  await flush();
+  latestToggle.reject(new Error("offline"));
+  await flush();
+  expect(useWords.getState().words[0]).toMatchObject({ mastered: false, familiarity: "forgot" });
+});
 it("does not dispatch queued mastery under a new owner", async () => {
   const first = deferred<Word>();
   api.patchWord.mockReturnValue(first.promise);
@@ -293,7 +327,7 @@ it("keeps a newer ordinary rating behind the retest while the old review is reco
   });
   useWords.setState({ words: [word] });
   await expect(useWords.getState().review(word, true, "old-before-retest")).rejects.toThrow("offline");
-  const retest = useWords.getState().rateRetest(word, "round", 0, false);
+  const retest = useWords.getState().rateRetest(word, "round", 0, "forgot");
   const newer = useWords.getState().review(word, "uncertain", "new-after-retest");
   await flush();
   expect(applied).toEqual([]);
@@ -308,7 +342,7 @@ it("does not send a retest after the owner switches while an old rating is in fl
   api.reviewWord.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(recovered.promise);
   useWords.setState({ words: [word] });
   await expect(useWords.getState().review(word, true, "pre-switch-review")).rejects.toThrow("offline");
-  const retest = useWords.getState().rateRetest(word, "old-owner-round", 0, false);
+  const retest = useWords.getState().rateRetest(word, "old-owner-round", 0, "forgot");
   const rejected = expect(retest).rejects.toMatchObject({ name: "AbortError" });
   expect(api.reviewWord).toHaveBeenCalledTimes(2);
   setToken(`test.${btoa(JSON.stringify({ sub: "8", ver: "second" }))}.signature`);
@@ -318,6 +352,39 @@ it("does not send a retest after the owner switches while an old rating is in fl
   await rejected;
   expect(api.rateWordRetest).not.toHaveBeenCalled();
   expect(useWords.getState().words).toEqual([word]);
+});
+
+it("keeps a saved reinforcement correction scoped to the account that submitted it", async () => {
+  const round: WordRetestRound = { id: "owner-reinforcement", words: 3, sentences: 0, familiar: 2, uncertain: 0,
+    forgot: 1, skipped: 0, next_item: null, confirmed_rating: "reinforced" };
+  const feedback = { title: "和题意有出入", detail: "这里需要问候语。", reference: word.text };
+  setToken(`test.${btoa(JSON.stringify({ sub: "7", ver: "first" }))}.signature`);
+  api.rateWordRetest.mockResolvedValue(round);
+  await useWords.getState().rateRetest(word, round.id, 0, "reinforced", feedback);
+  const readFirstOwner = captureRetestCorrection();
+  expect(readFirstOwner(round.id)).toMatchObject({ confirmed: true, feedback });
+
+  setToken(`test.${btoa(JSON.stringify({ sub: "8", ver: "second" }))}.signature`);
+  useWords.getState().reset();
+  expect(captureRetestCorrection()(round.id)).toBeUndefined();
+  expect(() => readFirstOwner(round.id)).toThrow("Owner changed");
+});
+
+it("does not restore a correction after another tab has already acknowledged it", async () => {
+  const round: WordRetestRound = { id: "acknowledged-reinforcement", words: 3, sentences: 0, familiar: 2, uncertain: 0,
+    forgot: 1, skipped: 0, next_item: null, confirmed_rating: "reinforced" };
+  const feedback = { title: "和题意有出入", detail: "这里需要问候语。", reference: word.text };
+  const save = () => useWords.getState().rateRetest(word, round.id, 0, "reinforced", feedback);
+  api.rateWordRetest.mockResolvedValue(round);
+  await save();
+  const correction = captureRetestCorrection()(round.id);
+  expect(correction).toMatchObject({ rating: "reinforced", confirmed: true });
+  acknowledgeRetestCorrection(correction!);
+
+  // The other tab had loaded the same card before it was confirmed and dismissed.
+  await save();
+  expect(api.rateWordRetest).toHaveBeenCalledTimes(2);
+  expect(captureRetestCorrection()(round.id)).toBeUndefined();
 });
 
 it("rebases mastery rollback on the latest idle authoritative refresh", async () => {

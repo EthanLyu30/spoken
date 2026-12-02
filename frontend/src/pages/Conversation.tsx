@@ -158,6 +158,8 @@ export default function Conversation() {
   } | null>(null);
   const callRef = useRef<VoiceCall | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
+  const partialReply = useRef<number | null>(null);
+  const activeVoiceReply = useRef<AbortSignal | null>(null);
   const turnMetaRef = useRef<UserTurnMetaMap>(turnMeta);
   const goingToReportRef = useRef(false); // true when leaving via 看小结 (report saves)
   const practiceIdRef = useRef(createPracticeId());
@@ -207,7 +209,7 @@ export default function Conversation() {
     callQueueRef.current?.stop();
     speakingRef.current?.stop();
     if (chime && !muted && messages.some(message => message.role === "user")) void playCafeChime();
-    setSession(id, messagesRef.current, practiceIdRef.current, marksRef.current, customScene);
+    setSession(id, transcriptForSave(), practiceIdRef.current, marksRef.current, customScene);
     navigate(`/report/${practiceIdRef.current}`);
   }
 
@@ -317,7 +319,7 @@ export default function Conversation() {
       callRef.current?.end();
       turnMetaRef.current = {};
       if (!goingToReportRef.current && id && generation === getAuthGeneration()) {
-        const msgs = messagesRef.current;
+        const msgs = transcriptForSave();
         if (msgs.some((m) => m.role === "user")) {
           const custom = isCustom ? (customScene ?? undefined) : undefined;
           const grade = postFeedback(id, msgs, undefined, custom).catch(() => undefined);
@@ -340,17 +342,29 @@ export default function Conversation() {
     return s.done;
   }
 
-  function setLastAssistant(content: string) {
-    setMessages((m) => {
-      const c = [...m];
-      for (let i = c.length - 1; i >= 0; i--) {
-        if (c[i].role === "assistant") {
-          c[i] = { role: "assistant", content };
-          break;
-        }
-      }
-      return c;
-    });
+  function transcriptForSave() {
+    const index = partialReply.current;
+    const transcript = messagesRef.current;
+    return index !== null && transcript[index]?.role === "assistant"
+      ? transcript.filter((_, position) => position !== index)
+      : transcript;
+  }
+
+  function discardPartialReply() {
+    const transcript = transcriptForSave();
+    partialReply.current = null;
+    if (transcript !== messagesRef.current) {
+      messagesRef.current = transcript;
+      setMessages(transcript);
+    }
+  }
+
+  function putReply(index: number, content: string) {
+    const next = [...messagesRef.current];
+    if (index > next.length || (next[index] && next[index].role !== "assistant")) return;
+    next[index] = { role: "assistant", content };
+    messagesRef.current = next;
+    setMessages(next);
   }
 
   async function send(
@@ -378,6 +392,7 @@ export default function Conversation() {
     )
       return;
     const ctrl = new AbortController();
+    const live = () => !ctrl.signal.aborted && isCurrent() && requestControllerRef.current === ctrl;
     bindInteraction(ctrl.signal, interactionId ?? newInteractionId());
     const turnInteractionId = getInteraction(ctrl.signal);
     const submittedAt = performance.now();
@@ -408,41 +423,41 @@ export default function Conversation() {
     const custom = isCustom ? (customScene ?? undefined) : undefined;
     let accepted = false;
     let started = false;
+    let readingStream = true;
     const onText = (t: string) => {
-      if (ctrl.signal.aborted || !isCurrent()) return;
+      if (!readingStream || !live()) return;
       if (!started) {
         started = true;
         setStreaming(true);
-        setMessages((m) => [...m, { role: "assistant", content: t }]);
-      } else {
-        setLastAssistant(t);
       }
+      partialReply.current = next.length;
+      putReply(next.length, t);
     };
     try {
       // Stream the reply token-by-token for lower perceived latency.
       const full = await streamChat(id, next, onText, ctrl.signal, custom);
-      if (ctrl.signal.aborted || !isCurrent()) return;
+      readingStream = false;
+      if (!live()) return;
       accepted = true;
       autoSpeakAllowedRef.current = true;
       setStreaming(false);
-      if (started) setLastAssistant(full);
-      else setMessages((m) => [...m, { role: "assistant", content: full }]);
+      partialReply.current = null;
+      putReply(next.length, full);
     } catch {
-      if (ctrl.signal.aborted || !isCurrent()) return;
-      // Streaming can be cut by a backend deploy, a proxy reset, or an SSE
-      // timeout. Recover the whole turn through the plain endpoint instead of
-      // making the learner tap retry; this also replaces any partial text.
+      readingStream = false;
+      if (!live()) return;
+      // Recover the whole turn through the plain endpoint if the stream fails.
       try {
         const r = await postChat(id, next, ctrl.signal, custom);
-        if (ctrl.signal.aborted || !isCurrent()) return;
+        if (!live()) return;
         accepted = true;
         autoSpeakAllowedRef.current = true;
         setStreaming(false);
-        if (started) setLastAssistant(r.reply);
-        else
-          setMessages((m) => [...m, { role: "assistant", content: r.reply }]);
+        partialReply.current = null;
+        putReply(next.length, r.reply);
       } catch {
-        if (ctrl.signal.aborted || !isCurrent()) return;
+        if (!live()) return;
+        discardPartialReply();
         setStreaming(false);
         setCanRetry(true);
         setError(
@@ -615,8 +630,12 @@ export default function Conversation() {
         },
         onPartial: (t) => { if (isCurrent()) setLiveCaption(t); },
         reply: async (userText, pcm, onSpeaking, signal) => {
-          signal.throwIfAborted();
-          if (!isCurrent()) throw new DOMException("Identity changed", "AbortError");
+          if (signal.aborted || !isCurrent() || attempt !== callAttemptRef.current) return "cancelled";
+          activeVoiceReply.current = signal;
+          const live = () => isCurrent() && !signal.aborted &&
+            activeVoiceReply.current === signal && attempt === callAttemptRef.current;
+          callQueueRef.current?.stop();
+          discardPartialReply();
           const appended = appendUserTurn(
             messagesRef.current,
             turnMetaRef.current,
@@ -640,55 +659,52 @@ export default function Conversation() {
           queue.startEarly?.();
           callQueueRef.current = queue;
           void queue.started.then(() => {
-            if (!signal.aborted && isCurrent()) onSpeaking();
+            if (live()) onSpeaking();
           });
           const cancelSpeech = () => queue.stop();
           signal.addEventListener("abort", cancelSpeech, { once: true });
 
           let started = false;
+          let readingStream = true;
           const onText = (txt: string) => {
-            if (signal.aborted || !isCurrent()) return;
-            if (!started) {
-              started = true;
-              setMessages((m) => [...m, { role: "assistant", content: txt }]);
-            } else {
-              setLastAssistant(txt);
-            }
+            if (!readingStream || !live()) return;
+            started = true;
+            partialReply.current = next.length;
+            putReply(next.length, txt);
             if (!mutedRef.current) queue.feed(txt);
           };
           try {
             const full = await streamChat(id, next, onText, signal, custom);
-            signal.throwIfAborted();
-            if (!isCurrent()) throw new DOMException("Identity changed", "AbortError");
-            if (started) setLastAssistant(full);
-            else
-              setMessages((m) => [...m, { role: "assistant", content: full }]);
+            readingStream = false;
+            if (!live()) return "cancelled";
+            partialReply.current = null;
+            putReply(next.length, full);
             await queue.end(mutedRef.current ? "" : full);
             if (queue.status?.phase === "cancelled") return "cancelled";
             if (queue.failed) throw new Error("语音播放失败，请点击回复旁的朗读按钮重试。");
           } catch (err) {
+            readingStream = false;
             queue.stop();
-            if (signal.aborted || started || !isCurrent()) throw err;
+            if (!live()) return "cancelled";
+            if (started) {
+              discardPartialReply();
+              throw err;
+            }
             // Streaming unavailable -> plain endpoint; speak the whole reply.
             const preparation = mutedRef.current ? undefined : prepareSpeech(signal);
             callPreparationRef.current?.dispose();
             callPreparationRef.current = preparation ?? null;
             try {
               const r = await postChat(id, next, signal, custom);
-              signal.throwIfAborted();
-              if (!isCurrent()) throw new DOMException("Identity changed", "AbortError");
-              if (started) setLastAssistant(r.reply);
-              else
-                setMessages((m) => [
-                  ...m,
-                  { role: "assistant", content: r.reply },
-                ]);
+              if (!live()) return "cancelled";
+              partialReply.current = null;
+              putReply(next.length, r.reply);
               const fallback = createSpeechQueue(id, getInteraction(signal), {preparation});
               callQueueRef.current = fallback;
               const cancelFallback = () => fallback.stop();
               signal.addEventListener("abort", cancelFallback, { once: true });
               void fallback.started.then(() => {
-                if (!signal.aborted && isCurrent()) onSpeaking();
+                if (live()) onSpeaking();
               });
               try {
                 await fallback.end(mutedRef.current ? "" : r.reply);
@@ -706,10 +722,13 @@ export default function Conversation() {
           } finally {
             signal.removeEventListener("abort", cancelSpeech);
             if (callQueueRef.current === queue) callQueueRef.current = null;
+            if (activeVoiceReply.current === signal) activeVoiceReply.current = null;
           }
         },
         interrupt: () => {
           // User talked over Pip — cut the read-aloud so they can take the turn.
+          if (!isCurrent() || attempt !== callAttemptRef.current) return;
+          discardPartialReply();
           callQueueRef.current?.stop();
           callQueueRef.current = null;
           speakingRef.current?.stop();
@@ -736,6 +755,7 @@ export default function Conversation() {
     callAttemptRef.current += 1;
     callRef.current?.end("user");
     callRef.current = null;
+    discardPartialReply();
     setCallPhase(null);
     setLiveCaption("");
     callQueueRef.current?.stop();

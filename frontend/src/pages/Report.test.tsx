@@ -119,8 +119,11 @@ it("saves the transcript and marked sentence on feedback failure, then sends a s
   const messages = [{ role: "user" as const, content }];
   useSession.getState().setSession("cafe", messages, `retry-grade-${sequence}`, [mark]);
   api.postFeedback.mockRejectedValueOnce(new Error("temporarily unavailable"));
+  api.postSession.mockResolvedValueOnce({ id: 18, created_at: "2026-11-25T01:02:03.123456", overall: null,
+    summary: "", tip: "", scores: [], corrections: [mark] });
   mount();
-  expect(await screen.findByRole("link", {name: /对话已保存为未评分/})).toBeVisible();
+  expect(await screen.findByRole("link", {name: /对话和错句标记已保存为未评分/}))
+    .toHaveAttribute("href", "/session/18?created_at=2026-11-25T01%3A02%3A03.123456");
   const samePractice = { client_session_id: `retry-grade-${sequence}`, messages, corrections: [mark] };
   expect(api.postSession).toHaveBeenNthCalledWith(1, expect.objectContaining({...samePractice, overall: null, scores: []}));
   await userEvent.click(screen.getByRole("button", {name: "重试生成"}));
@@ -146,7 +149,7 @@ it("saves a favorite confirmed after an unscored checkpoint when the summary sco
   expect(review.getByText(original)).toBeVisible();
   expect(review.getByText(suggestion)).toBeVisible();
   expect(review.getByText("已收藏")).toBeVisible();
-  expect(screen.getByRole("link", { name: /对话已保存为未评分/ })).toHaveAttribute("href",
+  expect(screen.getByRole("link", { name: /对话和错句标记已保存为未评分/ })).toHaveAttribute("href",
     "/session/18?created_at=2026-11-25T08%3A00%3A00.000123");
   expect(review.queryByRole("button", { name: /重练原句|填空|中译英/ })).not.toBeInTheDocument();
   expect(api.postSession).toHaveBeenNthCalledWith(2, expect.objectContaining({

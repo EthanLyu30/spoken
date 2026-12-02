@@ -22,57 +22,93 @@ beforeEach(() => {
   useWords.setState({ words: [word], fetchedOnce: true });
 });
 
-function openDeck(activity: "review" | "learn") {
-  return render(<WordReviewDeck deck={[word]} activity={activity} mode="flip"
+function openDeck(activity: "review" | "learn", mode: "translate" | "flip" = "translate") {
+  return render(<WordReviewDeck deck={[word]} activity={activity} mode={mode}
     review={useWords.getState().review} onDone={() => undefined} />);
 }
 
+it("repeats a missed expression immediately and saves a second unaided success as uncertain once", async () => {
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
+  await user.dblClick(screen.getByRole("button", { name: "想不起来" }));
+  expect(screen.getByText(/立即再试/)).toBeVisible();
+  expect(screen.queryByText(word.text)).not.toBeInTheDocument();
+  expect(review).not.toHaveBeenCalled();
+  await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String));
+  expect(screen.getByText("模糊")).toBeVisible();
+});
+
+it("does not count a promptless skipped card toward the group-end practice gap", async () => {
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  const first = { ...word, example: "That is a completely new approach." };
+  const second = { ...word, id: 2, text: "invoice", example: "Keep your invoice." };
+  const unavailable = { ...word, id: 3, text: "yes", example: "yes" };
+  render(<WordReviewDeck deck={[first, second, unavailable]} mode="cloze" review={review} onDone={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  await user.type(screen.getByLabelText("输入英文"), "invoice{Enter}");
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  await user.click(screen.getByRole("button", { name: "跳过这条" }));
+  expect(screen.getByRole("heading", { name: "复习完成！" })).toBeVisible();
+  expect(screen.getByText("1 条表达间隔不足，定级半小时后再复习。")).toBeVisible();
+  expect(review.mock.calls.map(([entry, choice]) => [entry.id, choice])).toEqual([[1, false], [2, true]]);
+});
+
 it("moves keyboard focus to the original answer when the reveal button is replaced", async () => {
   const user = userEvent.setup();
-  openDeck("learn");
+  openDeck("learn", "flip");
   await user.click(screen.getByRole("button", { name: "试着回忆" }));
   screen.getByRole("button", { name: "显示原文" }).focus();
   await user.keyboard("{Enter}");
   expect(screen.getByText(word.text, { exact: true })).toHaveFocus();
 });
 
-it("requires a submitted answer after closing the reference and lets the learner rate a nonmatching answer", async () => {
+it("keeps a wrong answer unaided on the immediate retry", async () => {
   const user = userEvent.setup();
   const review = vi.fn().mockResolvedValue(undefined);
   vi.mocked(checkWordTranslation).mockResolvedValue({ verdict: "different", feedback: "保留原句的行业。" });
   render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
 
   const input = screen.getByRole("textbox", { name: "输入英文" });
-  await user.type(input, "something");
-  await user.click(screen.getByRole("button", { name: "查看参考" }));
-  expect(screen.getByText(word.text)).toHaveFocus();
-  expect(screen.queryByRole("button", { name: /熟悉/ })).not.toBeInTheDocument();
-  expect(checkWordTranslation).not.toHaveBeenCalled();
-  await user.keyboard("{Escape}");
-  expect(input).toHaveFocus();
-  expect(input).toHaveValue("something");
-  expect(screen.queryByText(word.text)).not.toBeInTheDocument();
-  await user.clear(input);
+  expect(screen.queryByRole("button", { name: "查看参考" })).not.toBeInTheDocument();
   await user.type(input, "   {Enter}");
   expect(screen.getByRole("button", { name: "检查答案" })).toBeDisabled();
   expect(review).not.toHaveBeenCalled();
   await user.type(input, "a different expression{Enter}");
-  expect(await screen.findByText("和题意有出入")).toBeVisible();
+  expect(await screen.findByText(/立即再试/)).toBeVisible();
   expect(checkWordTranslation).toHaveBeenCalledExactlyOnceWith(word.id, "a different expression", expect.any(AbortSignal), word.created_at);
-  expect(screen.getByText(word.text)).toHaveFocus();
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  expect(screen.queryByText(word.text)).not.toBeInTheDocument();
+  expect(review).not.toHaveBeenCalled();
+});
+
+it("keeps the answer and the first attempt when checking is temporarily unavailable", async () => {
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(checkWordTranslation).mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ verdict: "equivalent", feedback: "意思一致" });
+  render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
+  await user.type(screen.getByRole("textbox", { name: "输入英文" }), "brand new{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("已保留你的作答");
+  expect(screen.getByRole("textbox", { name: "输入英文" })).toHaveValue("brand new");
+  expect(review).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "检查答案" }));
   expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String));
 });
 
-it("allows self-rating when grading fails after a submitted English answer", async () => {
+it("does not reveal the reference when a retest rating cannot be saved", async () => {
   const user = userEvent.setup();
-  const review = vi.fn().mockResolvedValue(undefined);
-  vi.mocked(checkWordTranslation).mockRejectedValue(new Error("offline"));
-  render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
-  await user.type(screen.getByRole("textbox", { name: "输入英文" }), "brand new{Enter}");
-  expect(await screen.findByText("暂时无法判断改写")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String));
+  const review = vi.fn().mockRejectedValue(new Error("offline"));
+  render(<WordReviewDeck deck={[word]} activity="retest" mode="translate" review={review} onDone={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("尚未确认保存");
+  expect(screen.queryByText(word.text, { exact: false })).not.toBeInTheDocument();
 });
 
 it("clears the save error and finishes learning when background replay confirms the exact receipt", async () => {
@@ -82,14 +118,14 @@ it("clears the save error and finishes learning when background replay confirms 
   const user = userEvent.setup();
   openDeck("learn");
   await user.click(screen.getByRole("button", { name: "试着回忆" }));
-  await user.click(screen.getByRole("button", { name: "显示原文" }));
-  await user.click(screen.getByRole("button", { name: "熟悉（记得）" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("熟悉标记尚未确认保存");
+  await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("熟悉定级尚未确认保存");
 
   await act(() => useWords.getState().refresh());
 
-  expect(await screen.findByRole("heading", { name: "学习完成！" })).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  expect(await screen.findByRole("heading", { name: "学习完成！" })).toBeVisible();
   const calls = vi.mocked(reviewWord).mock.calls;
   expect(calls).toHaveLength(2);
   expect(calls[1][3]).toBe(calls[0][3]);
@@ -102,9 +138,8 @@ it.each(["learn", "review"] as const)("does not schedule a replacement through a
   const replacement = { ...word, created_at: "2026-11-25T10:00:00.000002" };
   vi.mocked(getWords).mockResolvedValue([replacement]);
   await act(() => useWords.getState().refresh());
-  if (activity === "learn") await user.click(screen.getByRole("button", { name: "显示原文" }));
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("原卡片的标记不能保存");
+  await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("原卡片的定级不能保存");
   expect(reviewWord).not.toHaveBeenCalled();
   expect(useWords.getState().words).toEqual([replacement]);
 });
@@ -118,11 +153,12 @@ it("saves the restarted deck's newer selection even when the deck leaves during 
     .mockResolvedValueOnce(newSaved);
   const user = userEvent.setup();
   const original = openDeck("review");
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("熟悉标记尚未确认保存");
+  await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("熟悉定级尚未确认保存");
   original.unmount();
   const restarted = openDeck("review");
-  await user.click(screen.getByRole("button", { name: /遗忘/ }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
   expect(reviewWord).toHaveBeenCalledTimes(2);
   restarted.unmount();
   releaseOld(oldSaved);

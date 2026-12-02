@@ -207,10 +207,10 @@ it("teaches a new expression before recall and keeps it pending until its first 
   await user.click(screen.getByRole("button", { name: "试着回忆" }));
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), "layover{Enter}");
-  await user.click(screen.getByRole("button", { name: "熟悉（记得）" }));
   expect(await screen.findByRole("button", { name: "重试保存" })).toBeVisible();
   expect(screen.queryByText("学习完成！")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "重试保存" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(await screen.findByText("学习完成！")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "回到列表" }));
   expect(screen.getByRole("heading", { name: /把好表达/ })).toHaveFocus();
@@ -220,7 +220,7 @@ it("teaches a new expression before recall and keeps it pending until its first 
   expect(screen.getByRole("button", { name: "提前复习 1" })).toBeEnabled();
 });
 
-it("uses recall and self-rating for a newly saved sentence without a usable translation or blank", async () => {
+it("lets a learner view and skip a new expression without a scorable prompt", async () => {
   useWords.setState({ words: [{ id: 2, text: "OK.", meaning: "", example: "OK.", scenario_id: "negotiation",
     kind: "sentence", mastered: false, created_at: "" }] });
   const user = userEvent.setup();
@@ -232,12 +232,12 @@ it("uses recall and self-rating for a newly saved sentence without a usable tran
   expect(screen.queryByText("OK.")).not.toBeInTheDocument();
   expect(review).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "显示原文" }));
-  await user.click(screen.getByRole("button", { name: "模糊" }));
+  await user.click(screen.getByRole("button", { name: "跳过这条" }));
   expect(await screen.findByText("学习完成！")).toBeVisible();
-  expect(review).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 2, created_at: "" }), "uncertain", expect.any(String));
+  expect(review).not.toHaveBeenCalled();
 });
 
-it("reviews due words and keeps remember/forget and completion reachable", async () => {
+it("rates a due word familiar after a correct first answer", async () => {
   useWords.setState({
     words: [
       {
@@ -261,11 +261,11 @@ it("reviews due words and keeps remember/forget and completion reachable", async
       <WordBag />
     </MemoryRouter>,
   );
-  await pickMode(user, "flip");
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
-  await user.click(screen.getByRole("button", { name: "recommend" }));
   expect(screen.getByText("推荐")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: /记得/ }));
+  await user.type(screen.getByLabelText("输入英文"), "recommend{Enter}");
+  expect(screen.queryByRole("button", { name: /记得/ })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(rated()).toContainEqual([1, true]);
   expect(screen.getByText("复习完成！")).toBeVisible();
 });
@@ -282,9 +282,8 @@ it("shows the original negotiation context before a translation and during immed
   expect(screen.getByText("商务谈判")).toBeVisible();
   expect(screen.getByText(/交期与条款/)).toBeVisible();
   expect(screen.queryByText(sentence)).not.toBeInTheDocument();
-  await user.type(screen.getByLabelText("输入英文"), sentence + "{Enter}");
-  await user.click(screen.getByRole("button", { name: "模糊" }));
-  expect(screen.getByText("模糊巩固 · 第 2 / 2 遍")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  expect(screen.getByText(/立即再试/)).toBeVisible();
   expect(screen.getByText("商务谈判")).toBeVisible();
   expect(screen.queryByText(sentence)).not.toBeInTheDocument();
 });
@@ -304,9 +303,9 @@ it.each(["cloze", "flip"] as const)("shows the custom scene in %s and keeps the 
   expect(within(provenance).queryByText(previous)).not.toBeInTheDocument();
   if (mode === "cloze") {
     expect(screen.getByText("We could begin within a week of ____.")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "查看参考" }));
+    await user.type(screen.getByLabelText("输入英文"), "signing{Enter}");
   } else {
-    await user.click(screen.getByRole("button", { name: sentence }));
+    await user.click(screen.getByRole("button", { name: "显示原文" }));
   }
   expect(within(provenance).getByText(previous)).not.toBeVisible();
   await user.click(within(provenance).getByText("查看当时 Pip 的上一句"));
@@ -325,7 +324,7 @@ it("uses a topic label for manual entries and leaves unlabeled old entries alone
   expect(provenance).toHaveTextContent("谈价格");
   expect(within(provenance).queryByText("场景")).not.toBeInTheDocument();
   await user.type(screen.getByLabelText("输入英文"), "meet in the middle{Enter}");
-  await user.click(screen.getByRole("button", { name: "熟悉（记得）" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(screen.queryByRole("group", { name: "收藏来源" })).not.toBeInTheDocument();
 });
 
@@ -348,7 +347,7 @@ it.each([
   expect(prepareWordTranslation).toHaveBeenCalledExactlyOnceWith(word.id, word.created_at, expect.any(AbortSignal));
   if (sentence.includes("sales")) {
     await user.type(screen.getByLabelText("输入英文"), "i've had with software company for three years{Enter}");
-    expect(await screen.findByText("和题意有出入")).toBeVisible();
+    expect(await screen.findByText(/立即再试/)).toBeVisible();
   }
   await user.click(screen.getByRole("button", { name: "返回列表" }));
   await user.click(screen.getByRole("button", { name: name => name.startsWith(sentence) }));
@@ -356,11 +355,12 @@ it.each([
   expect(useWords.getState().words[0].meaning).toBe(note);
 });
 
-it.each(["unavailable", "offline"] as const)("requires a fresh fill-in on every pass when Chinese preparation is %s", async failure => {
+it.each(["unavailable", "offline", "answer-bearing"] as const)("retries a fresh fill-in before showing the correction when Chinese preparation is %s", async failure => {
   const word = { id: 1, text: "I'll have the draft ready by Friday.", meaning: "", example: "", scenario_id: "",
     kind: "sentence", mastered: false, created_at: "2026-11-25T10:11:12.000456", last_reviewed };
   useWords.setState({ words: [word] });
   if (failure === "offline") vi.mocked(prepareWordTranslation).mockRejectedValue(new Error("offline"));
+  else if (failure === "answer-bearing") vi.mocked(prepareWordTranslation).mockResolvedValue({ translation: `我会在周五之前准备好草稿。${word.text}` });
   else vi.mocked(prepareWordTranslation).mockResolvedValue({ translation: null });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
@@ -370,25 +370,20 @@ it.each(["unavailable", "offline"] as const)("requires a fresh fill-in on every 
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(await screen.findByText("I'll have the draft ready by ____.")).toBeVisible();
   expect(screen.getByText(modeLabels.cloze)).toBeVisible();
-  await user.type(screen.getByLabelText("输入英文"), "Friday{Enter}");
-  await user.click(screen.getByRole("button", { name: /遗忘/ }));
-  expect(screen.getByText("遗忘巩固 · 第 2 / 3 遍")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "查看参考" }));
-  expect(screen.queryByRole("button", { name: "完成这遍" })).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "关闭参考" }));
   await user.type(screen.getByLabelText("输入英文"), "Thursday{Enter}");
-  expect(screen.getByText("与参考填法不同")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "完成这遍" }));
-  expect(screen.getByText("遗忘巩固 · 第 3 / 3 遍")).toBeVisible();
+  expect(screen.getByText(/立即再试/)).toBeVisible();
   expect(screen.getByLabelText("输入英文")).toHaveValue("");
+  expect(screen.queryByText("Friday")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  expect(screen.getByText(word.text)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  expect(screen.getByText("复习完成！")).toBeVisible();
+  expect(screen.queryByLabelText("输入英文")).not.toBeInTheDocument();
   expect(rated()).toEqual([[1, false]]);
-  await user.type(screen.getByLabelText("输入英文"), "Friday{Enter}");
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
-  expect(rated()).toEqual([[1, false], [1, true]]);
   expect(prepareWordTranslation).toHaveBeenCalledTimes(1);
 });
 
-it("uses flip and an ordinary self-rating when translation preparation returns no prompt and no blank is possible", async () => {
+it("offers a neutral skip when translation preparation cannot make a prompt or blank", async () => {
   useWords.setState({ words: [{ id: 1, text: "OK.", meaning: "", example: "", scenario_id: "",
     kind: "sentence", mastered: false, created_at: "2026-11-25", last_reviewed }] });
   vi.mocked(prepareWordTranslation).mockResolvedValue({ translation: null });
@@ -397,8 +392,8 @@ it("uses flip and an ordinary self-rating when translation preparation returns n
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(await screen.findByText(modeLabels.flip)).toBeVisible();
   expect(screen.queryByLabelText("输入英文")).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
-  expect(rated()).toEqual([[1, true]]);
+  await user.click(screen.getByRole("button", { name: "跳过这条" }));
+  expect(rated()).toEqual([]);
 });
 
 it("starts a fresh review deck from the current due group after returning to the list", async () => {
@@ -415,7 +410,7 @@ it("starts a fresh review deck from the current due group after returning to the
   useWords.setState({
     words: [
       { ...base, id: 1, text: "first" },
-      { ...base, id: 2, text: "second" },
+      { ...base, id: 2, text: "second", meaning: "第二个" },
     ],
   });
   const user = userEvent.setup();
@@ -424,18 +419,17 @@ it("starts a fresh review deck from the current due group after returning to the
       <WordBag />
     </MemoryRouter>,
   );
-  await pickMode(user, "flip");
   await user.click(screen.getByRole("button", { name: "复习到期表达 2" }));
-  await user.click(screen.getByRole("button", { name: /记得/ }));
+  await user.type(screen.getByLabelText("输入英文"), "first{Enter}");
   useWords.setState({
     words: [
       { ...base, id: 1, text: "first", due_at: "2099-01-01" },
-      { ...base, id: 2, text: "second" },
+      { ...base, id: 2, text: "second", meaning: "第二个" },
     ],
   });
   await user.click(screen.getByRole("button", { name: "返回列表" }));
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
-  expect(screen.getByRole("button", { name: "second" })).toBeVisible();
+  expect(screen.getByText("第二个")).toBeVisible();
   expect(screen.getByText("第 1 / 1 条")).toBeVisible();
 });
 
@@ -451,9 +445,9 @@ it("advances immediately, keeps a failed review visible, and retries the origina
   review.mockReturnValueOnce(new Promise<void>((_resolve,r)=>{reject=r;})).mockResolvedValueOnce(undefined);
   useWords.setState({words:[{id:1,text:"hello",meaning:"你好",example:"",scenario_id:"",kind:"word",mastered:false,created_at:"",last_reviewed}]});
   const user=userEvent.setup();render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await pickMode(user, "flip");
   await user.click(screen.getByRole("button",{name:"复习到期表达 1"}));
-  await user.click(screen.getByRole("button",{name:/记得/}));
+  await user.type(screen.getByLabelText("输入英文"), "hello{Enter}");
+  await user.click(screen.getByRole("button",{name:"下一条"}));
   // The card advances before the network write settles.
   expect(screen.getByText("复习完成！")).toBeVisible();
   await act(async()=>{reject(new Error("lost response"));});
@@ -465,26 +459,22 @@ it("advances immediately, keeps a failed review visible, and retries the origina
 });
 
 
-it("keeps a repetition blocked while the selected rating awaits confirmation", async()=>{
+it("retries the same forgotten rating without scheduling the group-end practice", async()=>{
   review.mockRejectedValueOnce(new Error("response lost"))
     .mockRejectedValueOnce(new Error("response lost again")).mockResolvedValue(undefined);
   useWords.setState({words:[{id:1,text:"hello",meaning:"你好",example:"",scenario_id:"",kind:"word",mastered:false,created_at:"",last_reviewed}]});
   const user=userEvent.setup();render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await pickMode(user, "flip");
-  await user.click(screen.getByRole("button",{name:"复习到期表达 1"}));await user.click(screen.getByRole("button",{name:"遗忘（忘了）"}));
-  expect(screen.getByText("遗忘巩固 · 第 2 / 3 遍")).toBeVisible();
-  await user.click(screen.getByRole("button",{name:"hello"}));
-  expect(screen.getByRole("button",{name:"完成这遍"})).toBeDisabled();
+  await user.click(screen.getByRole("button",{name:"复习到期表达 1"}));
+  await user.click(screen.getByRole("button",{name:"想不起来"}));
+  await user.click(screen.getByRole("button",{name:"想不起来"}));
   await user.click(screen.getByRole("button",{name:"重试保存"}));
   expect(rated()).toEqual([[1,false],[1,false]]);
-  expect(screen.getByRole("button",{name:"完成这遍"})).toBeDisabled();
   await user.click(screen.getByRole("button",{name:"重试保存"}));
   expect(rated()).toEqual([[1,false],[1,false],[1,false]]);
-  await user.click(screen.getByRole("button",{name:"完成这遍"}));
-  await user.click(screen.getByRole("button",{name:"hello"}));
-  await user.click(screen.getByRole("button",{name:/遗忘/}));
+  expect(new Set(review.mock.calls.map(call => call[2])).size).toBe(1);
+  await user.click(screen.getByRole("button",{name:"下一条"}));
   expect(screen.getByText("复习完成！")).toBeVisible();
-  expect(rated()).toEqual([[1,false],[1,false],[1,false],[1,false]]);
+  expect(rated()).toEqual([[1,false],[1,false],[1,false]]);
   expect(screen.getByText("记得 0 · 待加强 1")).toBeVisible();
 });
 
@@ -504,10 +494,10 @@ it("lets the learner select a saved topic, translate its sentence, and save unce
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
   expect(screen.getByText("我会调查这件事。")).toBeVisible();
   expect(screen.queryByText("I will look into it.")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.type(screen.getByLabelText("输入英文"), "I will look into it");
   await user.click(screen.getByRole("button", { name: "检查答案" }));
   expect(screen.getByText("与参考一致")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "模糊" }));
   expect(rated()).toContainEqual([1, "uncertain"]);
 });
 
@@ -522,7 +512,9 @@ it("defaults to a usable cloze when no Chinese prompt is available and keeps fli
   await user.click(screen.getByRole("button", { name: "返回列表" }));
   await pickMode(user, "flip");
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
-  expect(screen.getByRole("button", { name: "receipt" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "显示原文" }));
+  expect(screen.getByText("receipt")).toBeVisible();
+  expect(rated()).toEqual([]);
 });
 
 it("masks a content word in a collected sentence even if it ends in a pronoun", async () => {
@@ -536,54 +528,89 @@ it("masks a content word in a collected sentence even if it ends in a pronoun", 
   expect(screen.getByText("look")).toBeVisible();
 });
 
-it("gives a forgotten expression exactly three fresh attempts and shows its final saved review date", async () => {
+it("teaches a single forgotten expression and defers it to its saved review date", async () => {
   const word = { id: 1, text: "I can meet you halfway.", meaning: "各让一步。", example: "I can meet you halfway.", scenario_id: "negotiation", kind: "phrase", mastered: false, created_at: "", last_reviewed };
-  review.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
-    useWords.setState({ words: [{ ...word, due_at: "2099-12-31T12:00:00Z" }] });
+  review.mockImplementationOnce(async () => {
+    useWords.setState({ words: [{ ...word, familiarity: "forgot", due_at: "2099-12-31T12:00:00Z" }] });
   });
   useWords.setState({ words: [word] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
   await user.click(screen.getByRole("button", { name: "复习到期表达 1" }));
-  await user.type(screen.getByLabelText("输入英文"), "I can meet you halfway{Enter}");
-  await user.click(screen.getByRole("button", { name: /遗忘/ }));
-  expect(screen.getByText("遗忘巩固 · 第 2 / 3 遍")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  expect(screen.getByText(/立即再试/)).toBeVisible();
   expect(screen.getByLabelText("输入英文")).toHaveValue("");
-  expect(screen.queryByRole("button", { name: "完成这遍" })).not.toBeInTheDocument();
-  await user.type(screen.getByLabelText("输入英文"), "i can meet you halfway{Enter}");
-  await user.click(screen.getByRole("button", { name: "完成这遍" }));
-  expect(rated()).toEqual([[1, false]]);
-  expect(screen.getByText("遗忘巩固 · 第 3 / 3 遍")).toBeVisible();
-  expect(screen.getByLabelText("输入英文")).toHaveValue("");
-  expect(screen.queryByText("与参考一致")).not.toBeInTheDocument();
-  await user.type(screen.getByLabelText("输入英文"), "I can meet you halfway.{Enter}");
-  await user.click(screen.getByRole("button", { name: /熟悉/ }));
+  expect(rated()).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  expect(screen.getByText(word.text)).toBeVisible();
+  expect(screen.getByText(/半小时后再复习/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(screen.getByText("复习完成！")).toBeVisible();
   expect(await screen.findByText(/下次复习.*2099/)).toBeVisible();
-  expect(rated()).toEqual([[1, false], [1, true]]);
+  expect(rated()).toEqual([[1, false]]);
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, false, expect.any(String), "due");
+  await user.click(screen.getByRole("button", { name: "回到列表" }));
+  expect(screen.queryByRole("button", { name: /提前复习/ })).not.toBeInTheDocument();
 });
 
-it("interleaves a mixed group by pass, respects the initial quota even when ratings change, and counts distinct expressions", async () => {
-  const base = { meaning: "释义", example: "", scenario_id: "", kind: "phrase", mastered: false, created_at: "", last_reviewed };
-  review.mockResolvedValue(undefined);
-  useWords.setState({ words: ["first", "second", "third"].map((text, i) => ({ ...base, id: i + 1, text })) });
+it("sends the early review context when a future expression is recalled", async () => {
+  const word = { id: 1, text: "layover", meaning: "转机停留", example: "", scenario_id: "airport", kind: "word",
+    mastered: false, created_at: "", last_reviewed, due_at: "2099-12-31T12:00:00Z", box: 2 };
+  useWords.setState({ words: [word] });
   const user = userEvent.setup();
   render(<MemoryRouter><WordBag /></MemoryRouter>);
-  await pickMode(user, "flip");
-  await user.click(screen.getByRole("button", { name: "复习到期表达 3" }));
-  for (const [word, rating] of [["first", /遗忘/], ["second", /^模糊$/], ["third", /熟悉/]] as const) {
-    expect(screen.getByRole("button", { name: word })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: rating }));
+  await user.click(screen.getByRole("button", { name: "提前复习 1" }));
+  await user.type(screen.getByLabelText("输入英文"), "layover{Enter}");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early");
+});
+
+it("makes a previously forgotten expression available when the retry is due", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-11-25T10:00:00Z"));
+    useWords.setState({ words: [{ id: 1, text: "layover", meaning: "转机停留", example: "", scenario_id: "airport",
+      kind: "word", mastered: false, created_at: "", last_reviewed, familiarity: "forgot", due_at: "2026-11-25T10:30:00Z" }] });
+    render(<MemoryRouter><WordBag /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "复习到期表达 0" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /提前复习/ })).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(30 * 60_000));
+    expect(screen.getByRole("button", { name: "复习到期表达 1" })).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
   }
-  expect(screen.getByText("遗忘巩固 · 第 2 / 3 遍")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "first" }));
-  await user.click(screen.getByRole("button", { name: "完成这遍" }));
-  expect(screen.getByText("模糊巩固 · 第 2 / 2 遍")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "second" }));
-  await user.click(screen.getByRole("button", { name: /遗忘/ }));
-  expect(screen.getByText("遗忘巩固 · 第 3 / 3 遍")).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "first" }));
-  await user.click(screen.getByRole("button", { name: "模糊" }));
-  expect(screen.getByText("熟悉 1 · 模糊 1 · 遗忘 1")).toBeVisible();
-  expect(rated()).toEqual([[1, false], [2, "uncertain"], [3, true], [2, false], [1, "uncertain"]]);
+});
+
+it("retries immediately, shuffles only missed expressions at the end, and saves each rating once", async () => {
+  const base = { example: "", scenario_id: "", kind: "phrase", mastered: false, created_at: "", last_reviewed };
+  review.mockResolvedValue(undefined);
+  useWords.setState({ words: ["first", "second", "third", "fourth"].map((text, i) => ({ ...base, id: i + 1, text, meaning: `释义 ${i + 1}` })) });
+  const user = userEvent.setup();
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  await user.click(screen.getByRole("button", { name: "复习到期表达 4" }));
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
+  try {
+    for (const item of [1, 2]) {
+      expect(screen.getByText(`释义 ${item}`)).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "想不起来" }));
+      expect(screen.getByText(`释义 ${item}`)).toBeVisible();
+      expect(screen.getByText(/立即再试/)).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "想不起来" }));
+      await user.click(screen.getByRole("button", { name: "下一条" }));
+    }
+  } finally {
+    random.mockRestore();
+  }
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.type(screen.getByLabelText("输入英文"), "third{Enter}");
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  await user.type(screen.getByLabelText("输入英文"), "fourth{Enter}");
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  for (const [label, text] of [["释义 2", "second"], ["释义 1", "first"]]) {
+    expect(screen.getByText(/组末补练/)).toBeVisible();
+    expect(screen.getByText(label)).toBeVisible();
+    await user.type(screen.getByLabelText("输入英文"), text + "{Enter}");
+    await user.click(screen.getByRole("button", { name: "下一条" }));
+  }
+  expect(screen.getByText("熟悉 1 · 模糊 1 · 遗忘 2")).toBeVisible();
+  expect(rated()).toEqual([[1, false], [2, false], [3, "uncertain"], [4, true]]);
 });

@@ -15,16 +15,30 @@ function needsReviewTranslation(word: Word): boolean {
   return word.kind === "sentence" || noteOpening.test(meaning) || englishUsagePattern.test(meaning);
 }
 
+const normalizeReviewText = (value: string) => value.normalize("NFKC").trim().toLowerCase()
+  .replace(/[‘’]/g, "'").replace(/\s+/g, " ");
+
+export function usableReviewTranslation(translation: string, reference: string): boolean {
+  if (!/\p{Script=Han}/u.test(translation)) return false;
+  const target = normalizeReviewText(reference).replace(/[.!?]+$/, "");
+  if (!target) return false;
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // A Chinese character next to the English still separates the target.
+  const answer = new RegExp(`(^|[^\\p{Script=Latin}\\p{N}])${escaped}(?![\\p{Script=Latin}\\p{N}])`, "u");
+  return !answer.test(normalizeReviewText(translation));
+}
+
 export function reviewModeForWord(word: Word, preferred: ReviewMode): ReviewMode {
   if (preferred === "translate" && (reviewPrompt(word, "translate") || needsReviewTranslation(word))) return "translate";
   if (preferred !== "flip" && reviewPrompt(word, "cloze")) return "cloze";
+  if (preferred === "translate" && word.text.trim()) return "translate";
   return "flip";
 }
 
 export function reviewPrompt(word: Word, mode: ReviewMode): { prompt: string; answer: string } | null {
   if (mode === "translate") {
     const meaning = word.review_translation?.trim() || (!needsReviewTranslation(word) ? word.meaning.trim() : "");
-    return /\p{Script=Han}/u.test(meaning) ? { prompt: meaning, answer: word.text } : null;
+    return usableReviewTranslation(meaning, word.text) ? { prompt: meaning, answer: word.text } : null;
   }
   if (mode !== "cloze") return null;
   const source = word.example.trim();
@@ -58,10 +72,8 @@ export function reviewPrompt(word: Word, mode: ReviewMode): { prompt: string; an
 }
 
 export function matchesReviewAnswer(input: string, reference: string): boolean {
-  const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase()
-    .replace(/[‘’]/g, "'").replace(/\s+/g, " ");
-  const answer = normalize(input);
-  const expected = normalize(reference);
+  const answer = normalizeReviewText(input);
+  const expected = normalizeReviewText(reference);
   const endsInQuestion = /\?[.!?]*$/;
   if (endsInQuestion.test(answer) !== endsInQuestion.test(expected)) return false;
   return answer.replace(/[.!?]+$/, "") === expected.replace(/[.!?]+$/, "");

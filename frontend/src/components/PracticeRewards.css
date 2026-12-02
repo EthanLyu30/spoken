@@ -18,8 +18,10 @@
 }
 .home-checkin svg { width: 17px; height: 17px; flex: none; color: var(--coral-deep); }
 .home-checkin-action[data-checked="true"] svg { color: inherit; }
-.home-practice-streak { display: grid; gap: 7px; min-width: 0; color: var(--muted); font-size: 14px; }
-.home-practice-days { display: flex; align-items: flex-end; gap: 7px; color: var(--ink); }
+.home-checkin-calendar { display: grid; gap: 7px; min-width: 0; color: var(--muted); font-size: 14px; }
+.home-checkin-calendar-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.home-checkin-calendar-label small { font-size: 11px; white-space: nowrap; }
+.home-checkin-days { display: flex; align-items: flex-end; gap: 7px; color: var(--ink); }
 .home-calendar-leaves {
   --day-leaf-width: 101px;
   --day-leaf-gap: 7px;
@@ -118,14 +120,11 @@
 .home-checkin-action:focus-visible { outline: 2px solid var(--coral-deep); outline-offset: 3px; }
 .home-checkin-action:disabled { cursor: default; }
 .home-checkin-action[data-checked="true"] { color: var(--leaf-deep); background: #eaf4e8; border-color: #d8e6d5; }
-.home-checkin-streak, .home-reward-message { color: var(--muted); font-size: 12px; line-height: 1.6; }
-.home-checkin-streak { text-align: center; }
-.home-checkin-streak strong { color: var(--ink); }
-.home-checkin-streak small { margin-inline-start: 5px; white-space: nowrap; }
+.home-reward-message { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .home-reward-message .ui-link { min-height: 40px; font-size: inherit; }
 
 @media (min-width: 1200px) {
-  .home-practice-streak {
+  .home-checkin-calendar {
     padding-block-end: 11px;
     border-block-end: 1px solid #d9bda7;
   }
@@ -141,12 +140,11 @@
     border-block-start: 1px solid var(--border);
   }
   .home-checkin h2 { grid-column: 1 / -1; font-size: 16px; }
-  .home-practice-streak { gap: 5px; font-size: 12px; }
+  .home-checkin-calendar { gap: 5px; font-size: 12px; }
   .home-calendar-leaves { --day-leaf-width: 61px; --day-leaf-gap: 6px; --day-font-size: 65px; }
   .home-calendar-digit { border-radius: 8px; }
   .home-calendar-unit { font-size: 13px; }
   .home-checkin-action { grid-column: 2; grid-row: 2; align-self: end; margin-block-start: 0; font-size: 13px; }
-  .home-checkin-streak { grid-column: 2; grid-row: 3; }
   .home-checkin .home-reward-message { grid-column: 1 / -1; }
 }
 
