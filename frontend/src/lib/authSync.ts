@@ -22,7 +22,6 @@ export function initializeAuthSync(): () => void {
     reconciling = false;
     if (!changed && guestChanged) invalidateGuestIdentity();
     guestChanged = false;
-    if (changed) void useAuth.getState().refresh();
     return changed;
   };
   const onStorage = (event: StorageEvent) => {
@@ -42,7 +41,10 @@ export function initializeAuthSync(): () => void {
     };
   } catch { /* storage events are sufficient when BC is unavailable */ }
   const unsubscribe = subscribeAuthGeneration((external) => {
-    if (!external) {
+    if (external) {
+      // A request can adopt a newer stored token before its browser event arrives.
+      if (getToken()) void useAuth.getState().refresh();
+    } else {
       try { channel?.postMessage({ type: "identity-changed" }); } catch { /* optional */ }
     }
   });

@@ -513,7 +513,8 @@ export function createSpeechQueue(_scenarioId?: string, interactionId = newInter
       } else {
         failed = true;
         if (localSynthesisFailed) failureStage = "local_synthesis";
-        playback.update({effectiveEngine:null,voice:null,fallbackReason:"browser-unavailable"});
+        playback.update({effectiveEngine:null,voice:null,
+          fallbackReason:voiceAvailability === "unsupported" ? "browser-unsupported" : "browser-unavailable"});
         return;
       }
       completed = !stopped;

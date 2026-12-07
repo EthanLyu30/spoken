@@ -14,6 +14,11 @@ export type AsrFallbackReason = typeof ASR_FALLBACK_REASONS[number];
 export const asrFallbackReason = (reason: AsrReason): AsrFallbackReason =>
   ASR_FALLBACK_REASONS.find(value => value === reason) ?? "unknown";
 
+/** The direct route was skipped before authorization or socket creation. */
+export class DirectAsrCooldownError extends Error {
+  constructor() { super("Direct ASR is cooling down"); this.name = "DirectAsrCooldownError"; }
+}
+
 export class AsrUserCancellation extends DOMException {
   constructor() { super("User ended the call", "AbortError"); }
 }

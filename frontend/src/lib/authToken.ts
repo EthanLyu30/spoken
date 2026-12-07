@@ -1,4 +1,6 @@
 /** Canonical current-page credentials. Only explicit reconciliation reads storage. */
+import { rotateClientId } from "./clientId";
+
 export const TOKEN_KEY = "spoken-token";
 let initialized = false;
 let currentToken: string | null = null;
@@ -7,18 +9,28 @@ let generation = 0;
 type Listener = (external: boolean) => void;
 const listeners = new Set<Listener>();
 
-/** Claims are used only for local cache keys. The server authorizes requests. */
-export function tokenCacheIdentity(token: string | null): { subject: string; version: string } | null {
+/** These unverified claims only guide local session handling. The server authorizes requests. */
+function readClaims(token: string | null): { sub?: unknown; ver?: unknown; exp?: unknown } | null {
   if (!token) return null;
   try {
     const part = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-    const payload = JSON.parse(atob(part.padEnd(Math.ceil(part.length / 4) * 4, "=")));
-    return typeof payload.sub === "string" && payload.sub
-      ? { subject: payload.sub, version: typeof payload.ver === "string" ? payload.ver : "" }
-      : null;
+    return JSON.parse(atob(part.padEnd(Math.ceil(part.length / 4) * 4, "=")));
   } catch {
     return null;
   }
+}
+
+export function tokenCacheIdentity(token: string | null): { subject: string; version: string } | null {
+  const payload = readClaims(token);
+  return typeof payload?.sub === "string" && payload.sub
+    ? { subject: payload.sub, version: typeof payload.ver === "string" ? payload.ver : "" }
+    : null;
+}
+
+export function accountTokenExpired(token: string): boolean {
+  const exp = readClaims(token)?.exp;
+  // Give small client clock differences a chance to be resolved by the server.
+  return typeof exp === "number" && Number.isFinite(exp) && Date.now() - 60_000 >= exp * 1000;
 }
 
 export function getToken(): string | null {
@@ -72,4 +84,13 @@ export function clearToken(): void {
   try { localStorage.removeItem(TOKEN_KEY); memoryOverride = false; }
   catch { memoryOverride = true; }
   adopt(null, false);
+}
+
+export function invalidateAccountToken(token: string, expectedGeneration: number): boolean {
+  // Another tab may have written a new credential before its storage event arrives.
+  reconcileAuthToken();
+  if (expectedGeneration !== getAuthGeneration() || token !== getToken()) return false;
+  rotateClientId();
+  clearToken();
+  return true;
 }

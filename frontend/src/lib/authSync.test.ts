@@ -57,6 +57,39 @@ it("reconciles latest durable identity, clears caches synchronously and ignores 
   expect(useAuth.getState().user).toBeNull();
   expect(useAuth.getState().resolving).toBe(false);
 });
+
+it("loads the newer profile when an old API rejection adopts it before the storage event", async () => {
+  const { token, useAuth } = await setup();
+  const { request } = await vi.importActual<typeof import("./api")>("./api");
+  let finish!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(resolve => { finish = resolve; })));
+  token.setToken("old-account");
+  const pending = request("/api/words");
+  localStorage.setItem(token.TOKEN_KEY, "new-account");
+  finish(new Response(JSON.stringify({ detail: "未登录或登录已过期" }), { status: 401 }));
+
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  storage(token.TOKEN_KEY, "new-account");
+  await vi.waitFor(() => expect(useAuth.getState()).toMatchObject({ user: account(2), resolving: false }));
+  expect(api.getMe).toHaveBeenCalledOnce();
+  expect(token.getToken()).toBe("new-account");
+});
+
+it("keeps another tab's newer login when an older profile request gets a generic 401", async () => {
+  const { token, useAuth } = await setup();
+  const { ApiError } = await import("./api");
+  let fail!: (error: Error) => void;
+  api.getMe.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+  token.setToken("old-account");
+  const oldRefresh = useAuth.getState().refresh();
+  localStorage.setItem(token.TOKEN_KEY, "new-account");
+  fail(new ApiError("GET /api/auth/me failed: 401", 401));
+
+  await oldRefresh;
+  expect(token.getToken()).toBe("new-account");
+  await vi.waitFor(() => expect(useAuth.getState()).toMatchObject({ user: account(2), resolving: false }));
+  expect(api.getMe).toHaveBeenCalledTimes(2);
+});
 it("starts guests immediately without hydrating another account's optional metadata or words", async () => {
   localStorage.setItem("spoken-auth", JSON.stringify({ state: { user: account(1) }, version: 0 }));
   localStorage.setItem("spoken-words", JSON.stringify({ state: { words: [{ id: 1, text: "private" }] }, version: 0 }));

@@ -4,7 +4,7 @@
  * In dev, requests to `/api/*` are proxied to the FastAPI server by Vite
  * (see vite.config.ts). In other environments, set VITE_API_BASE_URL.
  */
-import { getToken, getAuthGeneration, assertAuthGeneration, subscribeAuthGeneration } from "./authToken";
+import { accountTokenExpired, getToken, getAuthGeneration, assertAuthGeneration, invalidateAccountToken, subscribeAuthGeneration } from "./authToken";
 import { deviceTimezone, learningDay } from "./learningDay";
 import { getClientId } from "./clientId";
 import { readChatStream } from "./chatStream";
@@ -16,7 +16,7 @@ import { traceHeaders, getInteraction, reportTiming } from "./telemetry";
 import { assertAudioWithinLimit } from "./audioLimits";
 import { hasSustainedAudio } from "./incrementalPcm";
 import { AsrQuotaError, asrProviderError, isAsrQuotaCooling, isAsrQuotaError } from "./asrQuota";
-import { asrFailure, asrFallbackReason, type AsrFallbackReason } from "./asrDiagnostics";
+import { asrFailure, asrFallbackReason, DirectAsrCooldownError, type AsrFallbackReason } from "./asrDiagnostics";
 import { isDeletedPractice, recordCreationQuery } from "./practiceRecordStatus";
 export { withTimeout } from "./requestTimeout";
 
@@ -724,7 +724,9 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
   const priorOutcome = guestWrite ? latestTransitionOutcome() : null;
   const generation = getAuthGeneration();
   const checkGeneration = () => { if (generation !== getAuthGeneration()) throw new DOMException("Account changed", "AbortError"); };
-  const publicRead = (init?.method ?? "GET").toUpperCase() === "GET" && PUBLIC_READS.has(path.split("?", 1)[0]);
+  const route = path.split("?", 1)[0];
+  const publicRead = (init?.method ?? "GET").toUpperCase() === "GET" && PUBLIC_READS.has(route);
+  const accountRequest = !publicRead && (!route.startsWith("/api/auth/") || /^\/api\/auth\/me(\/|$)/.test(route));
   const ownerHeaders: Record<string, string> = publicRead ? {} : {
     "Content-Type": "application/json",
     "X-Client-Id": requestGuestId,
@@ -742,6 +744,13 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
     },
     signal: withTimeout(init?.signal, timeoutMs),
   };
+  const token = accountRequest ? getToken() : null;
+  const sessionToken = token && new Headers(requestInit.headers).get("Authorization") === `Bearer ${token}` ? token : null;
+  const invalidSessionMessage = "未登录或登录已过期";
+  if (sessionToken && accountTokenExpired(sessionToken)) {
+    if (invalidateAccountToken(sessionToken, generation)) throw new ApiError(invalidSessionMessage, 401);
+    checkGeneration();
+  }
   let settlePending: ((error?: unknown) => void) | null = null;
   if (ownerWrite) {
     let resolve!: () => void;
@@ -788,6 +797,8 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
         }
       } else {
         checkGeneration();
+        if (sessionToken && error.status === 401 && error.message === invalidSessionMessage &&
+            !invalidateAccountToken(sessionToken, generation)) checkGeneration();
         throw error;
       }
     }
@@ -1161,14 +1172,14 @@ export async function postAsr(
   if (isAsrQuotaCooling()) throw new AsrQuotaError();
   const interactionId = getInteraction(signal);
   if (liveFailure) {
-    // The live route already sent the recording. Use only the buffered route.
-    return postBufferedAsr(pcm, generation, liveFailure, signal, onTransport);
+    // The live route has already been tried. Recover the retained recording over HTTP.
+    return postBufferedAsr(pcm, generation, liveFailure, 2, signal, onTransport);
   }
   let fallbackReason: AsrFallbackReason;
   const directStarted = performance.now();
-  onTransport?.("direct");
   try {
     const text = await transcribeDirect(pcm, signal);
+    onTransport?.("direct");
     assertAuthGeneration(generation, signal);
     const hasText = Boolean(text.trim());
     reportTiming("asr.attempt", performance.now() - directStarted, {
@@ -1179,6 +1190,10 @@ export async function postAsr(
     if (hasText || !hasSustainedAudio(pcm)) return text;
     fallbackReason = "empty";
   } catch (error) {
+    if (error instanceof DirectAsrCooldownError) {
+      return postBufferedAsr(pcm, generation, "unavailable", 1, signal, onTransport);
+    }
+    onTransport?.("direct");
     const failure = asrFailure(error, signal, generation !== getAuthGeneration());
     fallbackReason = asrFallbackReason(failure.asr_reason);
     reportTiming("asr.attempt", performance.now() - directStarted, {
@@ -1190,13 +1205,14 @@ export async function postAsr(
     signal?.throwIfAborted();
     if ((error instanceof Error || error instanceof DOMException) && error.name === "AbortError") throw error;
   }
-  return postBufferedAsr(pcm, generation, fallbackReason, signal, onTransport);
+  return postBufferedAsr(pcm, generation, fallbackReason, 2, signal, onTransport);
 }
 
 async function postBufferedAsr(
   pcm: ArrayBuffer,
   generation: number,
   fallbackReason: AsrFallbackReason,
+  attempt: number,
   signal?: AbortSignal,
   onTransport?: (transport: "direct" | "buffered") => void,
 ): Promise<string> {
@@ -1233,14 +1249,14 @@ async function postBufferedAsr(
     assertAuthGeneration(generation, requestSignal);
     const hasText = Boolean(data.text.trim());
     reportTiming("asr.attempt", performance.now() - bufferedStarted, {
-      engine: "xfyun", transport: "buffered", interactionId, stage: "http_buffered", attempt: 2,
+      engine: "xfyun", transport: "buffered", interactionId, stage: "http_buffered", attempt,
       audio_bytes: pcm.byteLength, result_class: hasText ? "nonempty" : "empty", fallback_reason: fallbackReason,
       ...(hasText ? { outcome: "ok" } : { outcome: "error", asr_reason: "empty" }),
     });
     return data.text;
   } catch (error) {
     reportTiming("asr.attempt", performance.now() - bufferedStarted, {
-      engine: "xfyun", transport: "buffered", interactionId, stage: "http_buffered", attempt: 2,
+      engine: "xfyun", transport: "buffered", interactionId, stage: "http_buffered", attempt,
       audio_bytes: pcm.byteLength, fallback_reason: fallbackReason,
       ...asrFailure(error, requestSignal, generation !== getAuthGeneration()),
     });

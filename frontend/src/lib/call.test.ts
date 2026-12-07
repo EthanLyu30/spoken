@@ -192,6 +192,41 @@ describe("voice call ASR engine boundaries", () => {
   });
 
 
+  it("cancels the pending live handshake before submitting a short turn once over HTTP", async () => {
+    const { openAsrStream } = await vi.importActual<typeof import("./asrStream")>("./asrStream");
+    mocks.openAsrStream.mockImplementation(openAsrStream);
+    let sessionSignal: AbortSignal | undefined;
+    const fetcher = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/asr/session")) {
+        const pendingSignal = init?.signal;
+        sessionSignal = pendingSignal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          pendingSignal?.addEventListener("abort", () => reject(pendingSignal.reason), { once: true });
+        });
+      }
+      if (url.endsWith("/api/asr")) {
+        expect(sessionSignal?.aborted).toBe(true);
+        expect((init?.body as ArrayBuffer).byteLength).toBe((300 + 920) * 32);
+        return Promise.resolve(Response.json({ text: "Yes, please." }));
+      }
+      return Promise.resolve(new Response(null, { status: 202 }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const reply = vi.fn();
+    const call = await startVoiceCall({
+      onPhase: vi.fn(), reply, onError: vi.fn(),
+      transcribe: (pcm, _engine, signal, liveFailure) => transcribeSpeech(pcm, signal, "cloud", undefined, liveFailure),
+    });
+    try {
+      pushMs(300, 0.1);
+      pushMs(920, 0);
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+      expect(reply.mock.calls[0][0]).toBe("Yes, please.");
+      expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/api/asr/session"))).toHaveLength(1);
+      expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/api/asr"))).toHaveLength(1);
+    } finally { call.end(); }
+  });
+
   it.each([
     { scenario: "healthy final", finalAfter: 150, recoveryAt: null, firstAudio: 1_703 },
     { scenario: "missing final", finalAfter: 6_000, recoveryAt: 2_500, firstAudio: 7_514 },
@@ -475,6 +510,28 @@ describe("voice call ASR engine boundaries", () => {
       pushFrame(0.1); pushFrame(0.1);
       for (let i = 0; i < 4; i++) pushFrame(0);
       await vi.waitFor(() => expect(mocks.openAsrStream).toHaveBeenCalledTimes(2));
+    } finally { call.end(); }
+  });
+
+  it("can reopen a cloud stream on the next turn after an opening timeout", async () => {
+    const opened = { send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn().mockResolvedValue("next turn") };
+    mocks.openAsrStream.mockRejectedValueOnce(new DOMException("Handshake timeout", "TimeoutError")).mockResolvedValueOnce(opened);
+    const transcribe = vi.fn().mockResolvedValue("recovered turn");
+    const reply = vi.fn();
+    const call = await startVoiceCall({ onPhase: vi.fn(), transcribe, reply, onError: vi.fn() });
+    try {
+      pushMs(300, 0.1);
+      await Promise.resolve();
+      pushMs(920, 0);
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+      expect(transcribe.mock.lastCall?.[3]).toBe("timeout");
+
+      pushMs(300, 0.1);
+      await Promise.resolve();
+      pushMs(920, 0);
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(2));
+      expect(reply.mock.calls.map(([text]) => text)).toEqual(["recovered turn", "next turn"]);
+      expect(transcribe).toHaveBeenCalledOnce();
     } finally { call.end(); }
   });
 

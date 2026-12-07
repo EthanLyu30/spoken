@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { getStats, deleteWord } from "./api";
+import { getStats, deleteWord, getWords, loginUser, postWord } from "./api";
 import { progressGeneration } from "./progressCache";
-import { setToken, clearToken } from "./authToken";
+import { setToken, clearToken, getToken, TOKEN_KEY } from "./authToken";
+import { getClientId } from "./clientId";
 afterEach(() => { vi.unstubAllGlobals(); clearToken(); });
 it("sends a device timezone and invalidates progress after deletion", async () => {
   const fetcher = vi.fn().mockResolvedValue({ok:true,json:async()=>({})});
@@ -38,6 +39,50 @@ it("rejects a stale unauthorized response before exposing its status", async () 
   setToken("new");
   resolve({ok:false,status:401,json:async()=>({detail:"expired"})});
   await expect(pending).rejects.toMatchObject({name:"AbortError"});
+});
+
+it("ends an expired account session without dispatching its pending word write as a guest", async () => {
+  const expired = `header.${btoa(JSON.stringify({ sub: "1", exp: Math.floor(Date.now() / 1000) - 120 }))}.signature`;
+  const guest = getClientId();
+  const fetcher = vi.fn();
+  setToken(expired);
+  vi.stubGlobal("fetch", fetcher);
+
+  await expect(postWord({ text: "boarding pass" })).rejects.toMatchObject({ status: 401 });
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(getToken()).toBeNull();
+  expect(getClientId()).not.toBe(guest);
+});
+
+it("ends the current account session when an authenticated read is rejected", async () => {
+  const fetcher = vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({ detail: "未登录或登录已过期" }) });
+  setToken("revoked-account");
+  vi.stubGlobal("fetch", fetcher);
+
+  await expect(getWords()).rejects.toMatchObject({ status: 401 });
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher.mock.calls[0][1].headers.Authorization).toBe("Bearer revoked-account");
+  expect(getToken()).toBeNull();
+});
+
+it("preserves a newer login saved by another tab before an old 401 arrives", async () => {
+  let resolve!: (value: unknown) => void;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(r => { resolve = r; })));
+  setToken("old-account");
+  const pending = getWords();
+  localStorage.setItem(TOKEN_KEY, "new-account");
+  resolve({ ok: false, status: 401, json: async () => ({ detail: "未登录或登录已过期" }) });
+
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(getToken()).toBe("new-account");
+  expect(localStorage.getItem(TOKEN_KEY)).toBe("new-account");
+});
+
+it("preserves an existing session when signing in with the wrong password", async () => {
+  setToken("valid-account");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({ detail: "邮箱或密码不正确" }) }));
+  await expect(loginUser("test@example.test", "incorrect")).rejects.toMatchObject({ status: 401 });
+  expect(getToken()).toBe("valid-account");
 });
 
 it("does not dispatch an old request if identity changes while constructing headers", async () => {

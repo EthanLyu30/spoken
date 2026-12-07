@@ -4,6 +4,7 @@ import { getClientId } from "./clientId";
 import { withTimeout } from "./requestTimeout";
 import { bindInteraction, getInteraction, measureAsrStream, traceHeaders } from "./telemetry";
 import { AsrQuotaError, asrProviderError, isAsrQuotaCooling } from "./asrQuota";
+import { DirectAsrCooldownError } from "./asrDiagnostics";
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "";
 const FRAME = 1280;
@@ -21,7 +22,7 @@ export async function openDirectAsrStream(
   const generation = getAuthGeneration();
   assertAuthGeneration(generation, signal);
   if (isAsrQuotaCooling()) throw new AsrQuotaError();
-  if (Date.now() < unavailableUntil) throw new Error("Direct ASR is cooling down");
+  if (Date.now() < unavailableUntil) throw new DirectAsrCooldownError();
   try {
     const token = getToken();
     const headers = { "X-Client-Id": getClientId(), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...traceHeaders(signal) };

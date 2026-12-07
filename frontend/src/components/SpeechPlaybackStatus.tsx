@@ -1,9 +1,14 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSpeechPlayback, type SpeechPlayback } from "../store/speechPlayback";
+import { useVoice } from "../store/voice";
+import { LocalSpeechStatus } from "./LocalSpeechStatus";
 
 function PlaybackMessage({ playback }: { playback: SpeechPlayback }) {
   if (playback.phase === "error") {
+    if (playback.fallbackReason === "browser-unsupported") {
+      return <p>朗读暂时不可用，当前浏览器不支持系统朗读。可换用支持系统朗读的浏览器。</p>;
+    }
     if (playback.fallbackReason === "browser-unavailable") {
       return <p>朗读暂时不可用，浏览器尚未提供英语音色。请在设备的语音设置中添加英语音色，或在个人页的「语音设置」中选择「本地 AI 语音」。</p>;
     }
@@ -19,6 +24,20 @@ function PlaybackMessage({ playback }: { playback: SpeechPlayback }) {
   if (playback.phase === "preparing") return <p>正在准备朗读…</p>;
   if (playback.phase === "speaking") return <p>正在朗读…</p>;
   return null;
+}
+
+function LocalSpeechRecovery() {
+  const engine = useVoice(s => s.engine);
+  const setEngine = useVoice(s => s.setEngine);
+  return <div className="mt-3">
+    {engine === "local" ? <>
+      <p className="mb-2">本机朗读就绪后，请再次点击朗读。</p>
+      <LocalSpeechStatus browserSpeechAvailable={false} />
+    </> : <>
+      <p className="mb-2 text-xs text-muted">选择本地 AI 语音后，首次使用需要下载朗读和识别模型。</p>
+      <button type="button" onClick={() => setEngine("local")} className="rounded-full border border-border px-3 py-1 text-xs font-bold">使用本地 AI 语音</button>
+    </>}
+  </div>;
 }
 
 export function SpeechPlaybackStatus({suppressInlineErrors=false}:{suppressInlineErrors?:boolean}) {
@@ -46,8 +65,9 @@ export function SpeechPlaybackError() {
     return ()=>observer.disconnect();
   },[visible]);
   if (!visible || !playback) return null;
-  return createPortal(<section role="alert" className="fixed inset-x-4 top-4 z-[100] mx-auto max-w-lg rounded-2xl border border-coral bg-surface p-4 text-sm leading-relaxed text-ink shadow-pop">
+  return createPortal(<section role="alert" className="fixed inset-x-4 top-4 z-[100] mx-auto max-h-[calc(100dvh-2rem)] max-w-lg overflow-auto rounded-2xl border border-coral bg-surface p-4 text-sm leading-relaxed text-ink shadow-pop">
     <PlaybackMessage playback={playback}/>
+    {playback.fallbackReason === "browser-unsupported" && <LocalSpeechRecovery />}
     <button type="button" aria-label="关闭朗读错误提示" onClick={()=>setDismissedId(playback.id)} className="mt-2 rounded-full border border-border px-3 py-1 text-xs font-bold">关闭提示</button>
   </section>,host);
 }

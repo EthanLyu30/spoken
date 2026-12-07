@@ -99,57 +99,54 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
   let turnController: AbortController | null = null;
   let bargeFrames: Float32Array[] = [];
 
-  // Streaming ASR (live captions + zero re-upload). Best-effort: if the relay
-  // is unavailable we fall back to buffering the clip and POSTing it.
+  // Keep the whole recording available for recovery while sending live frames.
   let asr: AsrStream | null = null;
-  let asrUnavailable = false;
-  let asrOpening: Promise<void> | null = null;
-  let asrGeneration = 0;
+  let asrOpening: AbortController | null = null;
+  let liveError: unknown;
 
-  function invalidateCloudStream(): void {
-    asrGeneration += 1;
-    asr?.close();
+  function invalidateCloudStream(error?: unknown): void {
+    const opening = asrOpening;
+    const active = asr;
+    asrOpening = null;
     asr = null;
+    opening?.abort(error);
+    active?.close(error);
   }
 
-  function ensureStream(interactionId?: string): Promise<void> {
-    if (asr || asrUnavailable || ended) return Promise.resolve();
-    if (asrOpening) return asrOpening;
+  function ensureStream(interactionId?: string): void {
+    if (asr || asrOpening || ended) return;
 
-    const generation = asrGeneration;
-    let opened: AsrStream | null = null;
-    const opening = (async () => {
+    const opening = new AbortController();
+    const { signal } = opening;
+    asrOpening = opening;
+    let opened: AsrStream | undefined;
+    void (async () => {
       try {
         assertAuthGeneration(identityGeneration, lifetime.signal);
-        if (interactionId) bindInteraction(lifetime.signal, interactionId);
+        bindInteraction(signal, interactionId);
         opened = await openAsrStream({
           onPartial: (t) => {
-            if (!ended && !busy) cb.onPartial?.(t);
+            if (!signal.aborted && !ended && !busy) cb.onPartial?.(t);
           },
-          onClose: () => {
-            if (asr === opened) asr = null;
+          onClose: (error) => {
+            if (asr === opened) {
+              asr = null;
+              liveError = error;
+            }
           },
-        }, "en_us", lifetime.signal, { directFinalTimeoutMs: DIRECT_CALL_FINAL_TIMEOUT_MS });
-        if (ended || generation !== asrGeneration || busy || !started) {
+        }, "en_us", signal, { directFinalTimeoutMs: DIRECT_CALL_FINAL_TIMEOUT_MS });
+        if (ended || signal.aborted || busy || !started) {
           opened.close();
           return;
         }
-        if (interactionId) bindInteraction(opened, interactionId);
+        bindInteraction(opened, interactionId);
         asr = opened;
       } catch (error) {
-        if (generation === asrGeneration) {
-          asr = null;
-          // A quota cooling period must not disable streaming for the rest of
-          // this call; after the cooldown the next utterance may reopen it.
-          asrUnavailable = !isAsrQuotaError(error);
-        }
+        if (asrOpening === opening) liveError = error;
+      } finally {
+        if (asrOpening === opening) asrOpening = null;
       }
     })();
-    asrOpening = opening;
-    void opening.then(() => {
-      if (asrOpening === opening) asrOpening = null;
-    });
-    return opening;
   }
 
   let stream: MediaStream | null = null;
@@ -181,10 +178,11 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
 
   const selectAsr = () => {
     turnCaptureStartedAt = performance.now();
+    liveError = undefined;
     utteranceUsesLocalAsr = cb.preferLocalAsr?.() ?? false;
     if (utteranceUsesLocalAsr) invalidateCloudStream();
     else if (asr) bindInteraction(asr, turnInteractionId);
-    else void ensureStream(turnInteractionId);
+    else ensureStream(turnInteractionId);
   };
 
   const handle = async (pcm: ArrayBuffer, useLocalAsr: boolean, sentLiveAudio: boolean) => {
@@ -211,6 +209,16 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
       let streamAttempted = false;
       let streamFailed = false;
       let liveFailure: AsrFallbackReason | undefined = sentLiveAudio ? "disconnect" : undefined;
+      if (!useLocalAsr && liveError) {
+        if (isAsrQuotaError(liveError)) throw liveError;
+        liveFailure = asrFallbackReason(asrFailure(liveError).asr_reason);
+      }
+      if (!useLocalAsr && asrOpening) {
+        // The recording ended before live ASR was ready. Retire that handshake
+        // before sending the retained clip over HTTP.
+        invalidateCloudStream();
+        liveFailure = "unavailable";
+      }
       if (!useLocalAsr && asr) {
         streamAttempted = true;
         try {
@@ -461,7 +469,7 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
     const reason = source === "user" ? new AsrUserCancellation() : undefined;
     if (reason && started) {
       reportTiming("asr.attempt", performance.now() - turnCaptureStartedAt, {
-        interactionId: turnInteractionId, stage: "stream", attempt: asr?.transport === "relay" ? 2 : 1,
+        interactionId: turnInteractionId, stage: "stream", attempt: asr?.attempt ?? 1,
         engine: utteranceUsesLocalAsr ? "local" : "xfyun", transport: utteranceUsesLocalAsr ? "local" : asr?.transport,
         ...asrFailure(reason),
       });
@@ -473,7 +481,7 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
     turnController?.abort(reason);
     clearInterval(keepAlive);
     keepAlive = undefined;
-    invalidateCloudStream();
+    invalidateCloudStream(reason);
     teardownGraph();
   }
   // Installed before microphone acquisition; a late grant must release tracks

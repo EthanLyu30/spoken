@@ -6,7 +6,7 @@ import { openDirectAsrStream } from "./directAsr";
 import { bindInteraction, getInteraction, measureAsrStream, reportTiming, traceHeaders } from "./telemetry";
 import { assertAuthGeneration, getAuthGeneration } from "./authToken";
 import { AsrQuotaError, asrProviderError, isAsrQuotaCooling, isAsrQuotaError } from "./asrQuota";
-import { asrFailure, asrFallbackReason, type AsrFallbackReason } from "./asrDiagnostics";
+import { asrFailure, asrFallbackReason, DirectAsrCooldownError, type AsrFallbackReason } from "./asrDiagnostics";
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "";
 
@@ -19,6 +19,7 @@ function streamUrl(): string {
 
 export interface AsrStream {
   readonly transport?: "direct" | "relay";
+  readonly attempt?: number;
   send: (pcm: ArrayBuffer) => void;
   finishUtterance: () => Promise<string>;
   close: (error?: unknown) => void;
@@ -95,6 +96,7 @@ export async function openAsrStream(
       activeAt = performance.now();
       stream = {
         transport,
+        attempt,
         send(pcm) {
           activeAt ??= performance.now();
           bindTurn();
@@ -112,6 +114,7 @@ export async function openAsrStream(
       };
       return stream;
     } catch (error) {
+      if (error instanceof DirectAsrCooldownError) throw error;
       reportTiming("asr.attempt", performance.now() - started, {
         ...route, interactionId, stage: "open", ...asrFailure(error, signal, generation !== getAuthGeneration()),
       });
@@ -127,6 +130,7 @@ export async function openAsrStream(
     const failure = asrFailure(error, signal);
     if (failure.outcome === "cancelled") throw error;
     if (isAsrQuotaCooling()) throw new AsrQuotaError();
+    if (error instanceof DirectAsrCooldownError) return openRoute("relay", 1, openRelayAsrStream, "unavailable");
     return openRoute("relay", 2, openRelayAsrStream, asrFallbackReason(failure.asr_reason));
   }
 }

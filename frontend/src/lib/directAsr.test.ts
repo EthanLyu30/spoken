@@ -244,6 +244,71 @@ describe("direct cloud ASR transport", () => {
     second.stream.close();
   });
 
+  it("reports the failed direct authorization and selects relay first during cooldown", async () => {
+    const { openAsrStream } = await import("./asrStream");
+    const { bindInteraction } = await import("./telemetry");
+    const reports: Record<string, unknown>[] = [];
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/api/asr/session")) return new Response(null, { status: 503 });
+      reports.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 202 });
+    });
+
+    async function openRelay(id: string) {
+      const signal = new AbortController().signal;
+      bindInteraction(signal, id);
+      const opening = openAsrStream({ onPartial: vi.fn() }, "en_us", signal);
+      const socketCount = Socket.instances.length + 1;
+      await vi.waitFor(() => expect(Socket.instances).toHaveLength(socketCount));
+      const socket = Socket.instances.at(-1)!;
+      socket.onopen?.();
+      socket.onmessage?.({ data: JSON.stringify({ type: "ready" }) });
+      const stream = await opening;
+      expect(stream.transport).toBe("relay");
+      stream.close();
+    }
+
+    const firstTurn = "a".repeat(32);
+    const nextTurn = "b".repeat(32);
+    await openRelay(firstTurn);
+    await openRelay(nextTurn);
+
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/api/asr/session"))).toHaveLength(1);
+    expect(reports.filter(report => report.operation === "asr.attempt" && report.stage === "open")).toEqual([
+      expect.objectContaining({ interaction_id: firstTurn, transport: "direct", attempt: 1, outcome: "error", asr_reason: "unavailable" }),
+      expect.objectContaining({ interaction_id: firstTurn, transport: "relay", attempt: 2, outcome: "ok", fallback_reason: "unavailable" }),
+      expect.objectContaining({ interaction_id: nextTurn, transport: "relay", attempt: 1, outcome: "ok", fallback_reason: "unavailable" }),
+    ]);
+  });
+
+  it("sends a whole recording directly to buffered ASR while the provider connection cools down", async () => {
+    const { postAsr } = await import("./api");
+    const { socket, stream } = await ready();
+    stream.send(new ArrayBuffer(1280));
+    socket.onerror?.();
+
+    const reports: Record<string, unknown>[] = [];
+    const pcm = new ArrayBuffer(1280);
+    vi.mocked(fetch).mockReset().mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/api/asr")) {
+        expect(init?.body).toBe(pcm);
+        return Response.json({ text: "Recovered clip" });
+      }
+      if (String(url).endsWith("/api/telemetry/client")) {
+        reports.push(JSON.parse(String(init?.body)));
+        return new Response(null, { status: 202 });
+      }
+      throw new Error("Unexpected ASR authorization request");
+    });
+
+    const onTransport = vi.fn();
+    await expect(postAsr(pcm, undefined, onTransport)).resolves.toBe("Recovered clip");
+    expect(onTransport.mock.calls).toEqual([["buffered"]]);
+    expect(reports).toEqual([
+      expect.objectContaining({ operation: "asr.attempt", stage: "http_buffered", attempt: 1, outcome: "ok", fallback_reason: "unavailable" }),
+    ]);
+  });
+
   it("orders provider segments and applies a Chinese replacement before the final", async () => {
     const { stream, socket } = await ready(undefined, "zh_cn");
     stream.send(new ArrayBuffer(1280));

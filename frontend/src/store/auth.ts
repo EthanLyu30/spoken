@@ -4,7 +4,7 @@ import {
   beginOwnerTransition, completeOwnerTransition, enableOwnerWriteQueue, flushPendingWrites, retryPendingOwnerWrites,
   type AuthUser, ApiError,
 } from "../lib/api";
-import { clearToken, setToken, getToken, getAuthGeneration, subscribeAuthGeneration, tokenCacheIdentity } from "../lib/authToken";
+import { clearToken, setToken, getToken, getAuthGeneration, invalidateAccountToken, subscribeAuthGeneration, tokenCacheIdentity } from "../lib/authToken";
 import { rotateClientId } from "../lib/clientId";
 import { useWords } from "./words";
 import { useSession } from "./session";
@@ -176,7 +176,7 @@ export const useAuth = create<AuthState>((set, get) => ({
     } catch (error) {
       if (generation !== getAuthGeneration() || revision !== refreshRevision) return;
       if (error instanceof ApiError && error.status === 401) {
-        get().logout();
+        if (invalidateAccountToken(token, generation)) void useWords.getState().refresh();
       } else {
         // Keep a cached account usable during a transient outage; the token is
         // retained and the next refresh can recover it.
@@ -201,6 +201,7 @@ subscribeAuthGeneration(() => {
   refreshRevision++;
   resetOwner();
   const token = getToken();
+  if (!token) writeCachedUser(null, null);
   const cached = readCachedUser(token);
   useAuth.setState({
     user: cached,

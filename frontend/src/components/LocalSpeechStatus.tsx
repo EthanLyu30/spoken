@@ -8,7 +8,7 @@ const labels:Record<LocalSpeechModelState,string> = {
   ready:"已就绪", error:"加载或运行失败", unavailable:"此设备暂不可用",
 };
 
-export function LocalSpeechStatus() {
+export function LocalSpeechStatus({ browserSpeechAvailable = true }: { browserSpeechAvailable?: boolean }) {
   const snapshot = useSyncExternalStore(localSpeechCoordinator.subscribe,localSpeechCoordinator.getSnapshot);
   const models = [
     {id:"kokoro" as const,label:"本机朗读"},
@@ -22,7 +22,8 @@ export function LocalSpeechStatus() {
     <p className="mb-3 text-xs leading-relaxed text-muted">
       实验功能，仅负责本机英文朗读和录音识别；对话与评分仍需联网。
       首次下载和预热可能较久，文件会缓存在浏览器中，建议使用 Wi-Fi。
-      朗读未就绪时使用浏览器语音，浏览器也不可用时显示错误；识别未就绪时使用云端识别。
+      {browserSpeechAvailable && "朗读未就绪时使用浏览器语音，浏览器也不可用时显示错误。"}
+      识别未就绪时使用云端识别。
     </p>
     <div className="space-y-3">
       {models.map(({id,label})=>{
@@ -35,7 +36,7 @@ export function LocalSpeechStatus() {
           {model.state === "loading" && model.downloadedBytes > 0 &&
             <p className="mt-1 text-muted">本次已下载 {(model.downloadedBytes/1024/1024).toFixed(1)} MB；完整大小随运行方式而异。</p>}
           {model.state === "unavailable" && <p className="mt-1 text-muted">
-            {model.error === "save-data" ? "设备启用了节省流量模式，不下载模型。" : "当前设备能力受限，将使用备用语音。"}
+            {model.error === "save-data" ? "设备启用了节省流量模式，不下载模型。" : "当前设备能力受限，无法准备模型。"}
           </p>}
         </div>;
       })}
