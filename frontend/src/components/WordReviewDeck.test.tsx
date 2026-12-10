@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
-import { checkWordTranslation, getWords, reviewWord, type Word } from "../lib/api";
+import { ApiError, checkWordTranslation, getWords, reviewWord, type Word } from "../lib/api";
 import { clearToken } from "../lib/authToken";
 import { rotateClientId } from "../lib/clientId";
 import { useWords } from "../store/words";
@@ -27,6 +27,33 @@ function openDeck(activity: "review" | "learn", mode: "translate" | "flip" = "tr
     review={useWords.getState().review} onDone={() => undefined} />);
 }
 
+it("offers the rule-based suggestion without saving and applies the learner's choice", async () => {
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
+
+  await user.type(screen.getByLabelText("输入英文"), word.text + "{Enter}");
+  expect(screen.getByText("建议：熟悉")).toBeVisible();
+  expect(review).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "标记为模糊" }));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String));
+});
+
+it("runs guided output before the next schedule and preserves the box when familiarity overrides a miss", async () => {
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  render(<WordReviewDeck deck={[word]} mode="translate" review={review} onDone={vi.fn()} />);
+
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "带提示练习" }));
+  expect(screen.getByRole("textbox", { name: "补全空白" })).toBeVisible();
+  expect(review).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  expect(screen.getByText("建议：遗忘")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early");
+});
+
 it("repeats a missed expression immediately and saves a second unaided success as uncertain once", async () => {
   const user = userEvent.setup();
   const review = vi.fn().mockResolvedValue(undefined);
@@ -36,6 +63,7 @@ it("repeats a missed expression immediately and saves a second unaided success a
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   expect(review).not.toHaveBeenCalled();
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为模糊" }));
   expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String));
   expect(screen.getByText("模糊")).toBeVisible();
 });
@@ -49,8 +77,11 @@ it("does not count a promptless skipped card toward the group-end practice gap",
   render(<WordReviewDeck deck={[first, second, unavailable]} mode="cloze" review={review} onDone={vi.fn()} />);
   await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  await user.click(screen.getByRole("button", { name: "标记为遗忘" }));
   await user.click(screen.getByRole("button", { name: "下一条" }));
   await user.type(screen.getByLabelText("输入英文"), "invoice{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
   await user.click(screen.getByRole("button", { name: "下一条" }));
   await user.click(screen.getByRole("button", { name: "跳过这条" }));
   expect(screen.getByRole("heading", { name: "复习完成！" })).toBeVisible();
@@ -98,6 +129,7 @@ it("keeps the answer and the first attempt when checking is temporarily unavaila
   expect(screen.getByRole("textbox", { name: "输入英文" })).toHaveValue("brand new");
   expect(review).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "检查答案" }));
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
   expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String));
 });
 
@@ -107,8 +139,27 @@ it("does not reveal the reference when a retest rating cannot be saved", async (
   render(<WordReviewDeck deck={[word]} activity="retest" mode="translate" review={review} onDone={vi.fn()} />);
   await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  await user.click(screen.getByRole("button", { name: "标记为遗忘" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("尚未确认保存");
   expect(screen.queryByText(word.text, { exact: false })).not.toBeInTheDocument();
+});
+
+it.each([true, false])("shows the applicable retest follow-up for learning_pending=%s", async learningPending => {
+  const user = userEvent.setup();
+  const entry = { ...word, learning_pending: learningPending, familiarity: "forgot" as const };
+  render(<WordReviewDeck deck={[entry]} activity="retest" mode="translate" review={vi.fn().mockResolvedValue(true)}
+    onDone={vi.fn()} onRetestFeedbackContinue={vi.fn()} />);
+
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  await user.click(screen.getByRole("button", { name: "标记为遗忘" }));
+  await screen.findByRole("button", { name: "下一条" });
+  const pending = screen.queryByText("这条仍在待学习，可以先学下一条。");
+  const scheduled = screen.queryByText(/间隔不足就半小时后再复习/);
+  expect(Boolean(pending)).toBe(learningPending);
+  expect(Boolean(scheduled)).toBe(!learningPending);
 });
 
 it("clears the save error and finishes learning when background replay confirms the exact receipt", async () => {
@@ -119,6 +170,7 @@ it("clears the save error and finishes learning when background replay confirms 
   openDeck("learn");
   await user.click(screen.getByRole("button", { name: "试着回忆" }));
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("熟悉定级尚未确认保存");
 
   await act(() => useWords.getState().refresh());
@@ -139,9 +191,27 @@ it.each(["learn", "review"] as const)("does not schedule a replacement through a
   vi.mocked(getWords).mockResolvedValue([replacement]);
   await act(() => useWords.getState().refresh());
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("原卡片的定级不能保存");
   expect(reviewWord).not.toHaveBeenCalled();
   expect(useWords.getState().words).toEqual([replacement]);
+});
+
+it("refreshes learning membership when another tab already scheduled the open card", async () => {
+  const scheduled = { ...word, learning_pending: false, box: 1, familiarity: "familiar" as const,
+    last_reviewed: "2026-11-25T10:30:00", due_at: "2026-11-26T10:30:00" };
+  vi.mocked(getWords).mockResolvedValue([scheduled]);
+  vi.mocked(reviewWord).mockRejectedValue(new ApiError("已进入复习", 409, "word_changed"));
+  const user = userEvent.setup();
+  render(<WordReviewDeck deck={[word]} mode="translate" activity="learn"
+    review={(entry, rating, id) => useWords.getState().review(entry, rating, id, "learn_confirm")} onDone={vi.fn()} />);
+
+  await user.click(screen.getByRole("button", { name: "试着回忆" }));
+  await user.type(screen.getByLabelText("输入英文"), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("原卡片的定级不能保存");
+  await waitFor(() => expect(useWords.getState().words).toEqual([scheduled]));
+  expect(reviewWord).toHaveBeenCalledOnce();
 });
 
 it("saves the restarted deck's newer selection even when the deck leaves during receipt recovery", async () => {
@@ -154,11 +224,14 @@ it("saves the restarted deck's newer selection even when the deck leaves during 
   const user = userEvent.setup();
   const original = openDeck("review");
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("熟悉定级尚未确认保存");
   original.unmount();
   const restarted = openDeck("review");
   await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  await user.click(screen.getByRole("button", { name: "标记为遗忘" }));
   expect(reviewWord).toHaveBeenCalledTimes(2);
   restarted.unmount();
   releaseOld(oldSaved);

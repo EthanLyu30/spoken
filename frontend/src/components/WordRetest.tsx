@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, getWordRetest, startWordRetest, type WordRetestRating, type WordRetestRound, type WordRetestState } from "../lib/api";
+import { ApiError, getWordRetest, startWordRetest, type WordRetestLearningSnapshot, type WordRetestRating,
+  type WordRetestRound, type WordRetestState } from "../lib/api";
 import { getAuthGeneration } from "../lib/authToken";
+import { isLearningWord } from "../lib/wordReview";
 import { acknowledgeRetestCorrection, captureRetestCorrection, captureRetestProgress, isRetestCorrectionAcknowledged, saveRetestFirstMiss, useWords,
   type RetestCorrection, type RetestFeedback } from "../store/words";
 import { WordReviewDeck } from "./WordReviewDeck";
@@ -9,7 +11,10 @@ import { WordBagArtwork, WordBagMotionProvider } from "./WordBagArtwork";
 type Focus = "uncertain" | "forgot";
 
 type RetestProps = { onClose: () => void; onFocus: (focus: Focus) => void };
-type RetestSaveOptions = { waitForFeedback?: boolean; correction?: RetestCorrection; feedback?: RetestFeedback };
+type RetestSaveOptions = { waitForFeedback?: boolean; correction?: RetestCorrection; feedback?: RetestFeedback;
+  learningSnapshot?: WordRetestLearningSnapshot };
+type RetestReplay = { rating: WordRetestRating; failed: boolean; correction?: RetestCorrection;
+  learningSnapshot?: WordRetestLearningSnapshot };
 
 export function WordRetest(props: RetestProps) {
   return <WordBagMotionProvider><WordRetestContent {...props} /></WordBagMotionProvider>;
@@ -21,11 +26,12 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+  const [staleWord, setStaleWord] = useState(false);
   const [scopePending, setScopePending] = useState(false);
   const [scopeError, setScopeError] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [initialSecondTry, setInitialSecondTry] = useState(false);
-  const [replay, setReplay] = useState<{ rating: WordRetestRating; failed: boolean; correction?: RetestCorrection } | null>(null);
+  const [replay, setReplay] = useState<RetestReplay | null>(null);
   const [restoredCorrection, setRestoredCorrection] = useState<RetestCorrection | null>(null);
   const active = useRef(false);
   const confirmedNextRound = useRef<WordRetestRound | null>(null);
@@ -41,6 +47,7 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
   const rated = round ? round.familiar + round.uncertain + round.forgot : 0;
   const total = round ? round.words + round.sentences : 0;
   const deferred = round?.reinforcement_deferred ?? 0;
+  const learningPending = round?.learning_pending_count ?? 0;
   const continueRound = Boolean(item);
   const sceneCount = includeScene ? state?.unadded_scene ?? 0 : 0;
   const completed = Boolean(round && !item && !restoredCorrection && !replay);
@@ -71,27 +78,40 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
   const advanceRound = useCallback((saved: WordRetestRound) => {
     if (!current()) return;
     confirmedNextRound.current = null;
+    setStaleWord(false);
     setInitialSecondTry(false);
     setState(previous => previous && { ...previous, round: saved });
     if (!saved.next_item) void refreshScope(saved.id);
   }, [current, refreshScope]);
 
   const record = useCallback(async (target: WordRetestRound, rating: WordRetestRating,
-    { waitForFeedback, correction, feedback = correction?.feedback }: RetestSaveOptions = {}): Promise<true | void> => {
+    { waitForFeedback, correction, feedback = correction?.feedback,
+      learningSnapshot = correction?.learningSnapshot }: RetestSaveOptions = {}): Promise<true | void> => {
     const candidate = correction ?? target.next_item;
     const candidatePhase = rating === "reinforced" ? "reinforcement" : "assessment";
     if (!candidate || !current()) throw new DOMException("Identity changed", "AbortError");
     let saved: WordRetestRound;
     try {
-      saved = await useWords.getState().rateRetest(candidate.word, target.id, candidate.position, rating, feedback);
+      saved = await useWords.getState().rateRetest(candidate.word, target.id, candidate.position, rating, feedback, learningSnapshot);
     } catch (cause) {
       if (!(cause instanceof ApiError) || ![404, 409].includes(cause.status) || !current()) throw cause;
+      if (cause.status === 409 && cause.code === "retest_word_changed") {
+        confirmedNextRound.current = null;
+        setInitialSecondTry(false);
+        setReplay(null);
+        setRestoredCorrection(null);
+        setStaleWord(true);
+        setError("");
+        setState(null);
+        setAttempt(value => value + 1);
+        return;
+      }
       const reconcile = captureRetestProgress();
       const refreshed = await getWordRetest();
       if (current()) {
         if (refreshed.round?.id === target.id && refreshed.round.next_item?.position === candidate.position &&
             (refreshed.round.next_item.phase ?? "assessment") === candidatePhase) throw cause;
-        setInitialSecondTry(reconcile(refreshed.round) === "second_attempt");
+        setInitialSecondTry(reconcile(refreshed.round)?.rating === "second_attempt");
         setState(refreshed);
         setError("重测进度已在另一处更新，已同步最新题目。");
       }
@@ -130,17 +150,19 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
     }
   }
 
-  const replaySave = useCallback(async (target: WordRetestRound, rating: WordRetestRating, correction?: RetestCorrection) => {
+  const replaySave = useCallback(async (target: WordRetestRound, rating: WordRetestRating, correction?: RetestCorrection,
+    learningSnapshot = correction?.learningSnapshot) => {
     const item = target.next_item;
     const savedCorrection = correction ?? (rating === "forgot" && item ? {
-      roundId: target.id, position: item.position, word: item.word, confirmed: false,
+      roundId: target.id, position: item.position, word: item.word, confirmed: false, learningSnapshot,
     } : undefined);
-    setReplay({ rating, failed: false, correction: savedCorrection });
+    const action = { rating, failed: false, correction: savedCorrection, learningSnapshot };
+    setReplay(action);
     try {
-      await record(target, rating, { correction: savedCorrection });
-      if (current()) setReplay(null);
+      await record(target, rating, { correction: savedCorrection, learningSnapshot });
+      if (current()) setReplay(previous => previous === action ? null : previous);
     } catch {
-      if (current()) setReplay({ rating, failed: true, correction: savedCorrection });
+      if (current()) setReplay(previous => previous === action ? { ...action, failed: true } : previous);
     }
   }, [current, record]);
 
@@ -156,14 +178,14 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
         const saved = reconcile(result.round);
         const correction = reconcileCorrection(result.round?.id);
         setState(result);
-        setInitialSecondTry(saved === "second_attempt");
+        setInitialSecondTry(saved?.rating === "second_attempt");
         if (result.round && correction) {
           setRunning(true);
           if (correction.confirmed) setRestoredCorrection(correction);
           else void replaySave(result.round, correction.rating ?? "forgot", correction);
-        } else if (result.round && saved && saved !== "second_attempt") {
+        } else if (result.round && saved && saved.rating !== "second_attempt") {
           setRunning(true);
-          void replaySave(result.round, saved);
+          void replaySave(result.round, saved.rating, undefined, saved.learningSnapshot);
         }
       } catch {
         if (!controller.signal.aborted && current()) setError("暂时无法读取重测进度。");
@@ -204,12 +226,14 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
       </> : null}
     </div>
     {error && <p role="alert" className="wordbag-retest-error">{error}</p>}
+    {staleWord && <p role="alert" className="wordbag-retest-error">这条收藏的学习进度已更新，请重新作答。</p>}
     {!state ? error ? <button type="button" className="ui-secondary" onClick={() => { setError(""); setAttempt(n => n + 1); }}>重试读取</button>
       : <p role="status">正在读取收藏和重测进度…</p> : <>
       {round && completed && <div className="wordbag-retest-result">
         <h3 ref={resultHeading} tabIndex={-1}>重测完成</h3>
         <dl><div><dt>熟悉</dt><dd>{round.familiar}</dd></div><div><dt>模糊</dt><dd>{round.uncertain}</dd></div><div><dt>遗忘</dt><dd>{round.forgot}</dd></div></dl>
         {deferred > 0 && <p>有 {deferred} 条遗忘表达安排在定级 30 分钟后复习。</p>}
+        {learningPending > 0 && <p>有 {learningPending} 条表达仍在待学习，确认熟悉后会安排复习。</p>}
         <div className="wordbag-retest-actions">
           {round.forgot > 0 && <button type="button" className="ui-secondary" onClick={() => onFocus("forgot")}>查看遗忘的表达</button>}
           {round.uncertain > 0 && <button type="button" className="ui-secondary" onClick={() => onFocus("uncertain")}>查看模糊的表达</button>}
@@ -227,15 +251,19 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
         <button type="button" className="ui-button" onClick={continueAfterFeedback}>下一条</button>
       </section> : round && replay ? replay.failed ? <div role="alert" className="wordbag-save-error">
         <span>上次重测进度尚未确认保存。</span>
-        <button type="button" className="ui-button" onClick={() => void replaySave(round, replay.rating, replay.correction)}>重试保存</button>
+        <button type="button" className="ui-button" onClick={() => void replaySave(round, replay.rating, replay.correction,
+          replay.learningSnapshot)}>重试保存</button>
       </div> : <p role="status">正在保存上次重测进度…</p>
-      : round && item && running ? <WordReviewDeck key={`${round.id}:${phase}:${item.position}`} deck={[item.word]} activity="retest"
+      : round && item && running ? <WordReviewDeck key={`${round.id}:${phase}:${item.position}:${attempt}`} deck={[item.word]} activity="retest"
         mode="translate" reinforcement={phase === "reinforcement"} initialSecondTry={initialSecondTry}
         onFirstMiss={() => {
           if (!current()) throw new DOMException("Identity changed", "AbortError");
           saveRetestFirstMiss(item.word, round.id, item.position);
         }}
-        review={(_word, choice) => record(round, choice === "uncertain" ? choice : choice ? "familiar" : "forgot", { waitForFeedback: choice === false })}
+        review={(word, choice) => record(round, choice === "uncertain" ? choice : choice ? "familiar" : "forgot", {
+          waitForFeedback: choice === false,
+          learningSnapshot: { learning: isLearningWord(word), last_reviewed: word.last_reviewed ?? null },
+        })}
         onRetestFeedbackContinue={continueAfterFeedback}
         onReinforce={(_word, feedback) => record(round, "reinforced", { feedback })}
         onSkip={async () => { await record(round, "unavailable"); }} onDone={onClose} />

@@ -8,7 +8,7 @@ import { useWords } from "../store/words";
 import { speakText } from "../lib/speech";
 import { getScenario } from "../data/scenarios";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
-import { familiarityOf, reviewDueAt, reviewModeForWord, type ReviewMode } from "../lib/wordReview";
+import { familiarityOf, isLearningWord, reviewDueAt, reviewModeForWord, type ReviewMode } from "../lib/wordReview";
 import { SceneBookmarks } from "../components/SceneBookmarks";
 import { WordReviewDeck, ReviewDue } from "../components/WordReviewDeck";
 import { WordReviewContext } from "../components/WordReviewContext";
@@ -22,6 +22,7 @@ const familiarityLabels = { new: "待学习", familiar: "熟悉", uncertain: "�
 const unclassified = "未分类";
 const topicOf = (word: Word) => word.topic || getScenario(word.scenario_id)?.titleZh || (word.scenario_id === "custom" ? "自定义场景" : unclassified);
 const kindOf = (word: Word) => word.kind === "sentence" ? "sentence" : "word";
+const awaitingLearning = (word: Word) => !word.mastered && isLearningWord(word);
 const dueTime = (word: Word) => reviewDueAt(word.due_at)?.getTime() ?? 0;
 type AddNotice = { status: "saved" | "duplicate"; word: Word } | { status: "error"; reason: string };
 
@@ -202,7 +203,7 @@ function WordBagContent() {
     if (!current) return;
     if (topic && topicOf(current) !== topic) selectTopic(topicOf(current));
     if (kind !== "all" && kindOf(current) !== kind) setKind("all");
-    if (familiarity && familiarityOf(current) !== familiarity) setFamiliarity("");
+    if (familiarity && (familiarity === "new" ? !awaitingLearning(current) : familiarityOf(current) !== familiarity)) setFamiliarity("");
     setOpen(current.id);
     if (open === current.id) document.getElementById(`wordbag-entry-${current.id}`)?.focus();
     else jumpTo.current = current.id;
@@ -228,10 +229,10 @@ function WordBagContent() {
   }
   const topicWords = all.filter(w => !topic || topicOf(w) === topic);
   const active = topicWords.filter(w => (kind === "all" || kindOf(w) === kind)
-    && (!familiarity || familiarityOf(w) === familiarity));
+    && (!familiarity || (familiarity === "new" ? awaitingLearning(w) : familiarityOf(w) === familiarity)));
   const eligible = active.filter(w => w.id > 0 && (!w.mastered || familiarity === "familiar"));
-  const newWords = eligible.filter(word => familiarityOf(word) === "new");
-  const learned = eligible.filter(word => familiarityOf(word) !== "new").sort((a, b) => dueTime(a) - dueTime(b) || a.id - b.id);
+  const newWords = eligible.filter(awaitingLearning);
+  const learned = eligible.filter(word => !isLearningWord(word)).sort((a, b) => dueTime(a) - dueTime(b) || a.id - b.id);
   const now = Date.now();
   const due = learned.filter(word => !word.mastered && dueTime(word) <= now);
   const early = learned.filter(word => familiarityOf(word) !== "forgot" || dueTime(word) <= now);
@@ -272,7 +273,8 @@ function WordBagContent() {
         </header>
         {retesting ? <WordRetest onClose={closeRetest} onFocus={closeRetest} /> : deck && <WordReviewDeck
           deck={deck.words} mode={deck.mode} activity={deck.kind === "learn" ? "learn" : "review"}
-          review={(word, choice, intentId) => reviewWordId(word, choice, intentId, deck.kind)} onDone={closeDeck} />}
+          review={(word, choice, intentId, activityOverride) => reviewWordId(word, choice, intentId,
+            deck.kind === "learn" ? "learn_confirm" : activityOverride ?? deck.kind)} onDone={closeDeck} />}
       </main>
       <BottomNav />
     </div>;
@@ -430,7 +432,7 @@ function WordBagContent() {
                             {w.text}
                           </span>
                           <span className="wordbag-entry-meta">
-                            {w.id > 0 && familiarityOf(w) === "new" && <span className="wordbag-new-label">待学习</span>}
+                            {w.id > 0 && awaitingLearning(w) && <span className="wordbag-new-label">待学习</span>}
                             {w.mastered && (
                               <Check className="h-4 w-4 text-leaf" />
                             )}

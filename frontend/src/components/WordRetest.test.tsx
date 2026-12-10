@@ -1,5 +1,5 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ApiError, checkWordTranslation, getWordRetest, getWords, rateWordRetest, reviewWord, startWordRetest, type Word, type WordRetestRound,
   type WordRetestState } from "../lib/api";
@@ -22,13 +22,23 @@ beforeEach(() => {
   useWords.getState().reset();
 });
 
-it("restores the second attempt after reopening the same retest item", async () => {
+const newWordSnapshot = { learning: true, last_reviewed: null };
+
+async function confirmForgottenAssessment(user: UserEvent) {
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(await screen.findByRole("button", { name: "稍后再练" }));
+  await user.click(await screen.findByRole("button", { name: "标记为遗忘" }));
+}
+
+it.each([["模糊", "uncertain"], ["熟悉", "familiar"]] as const)("restores the second attempt and honors a %s rating after reopening", async (label, rating) => {
   const word: Word = { id: 21, text: "delivery", meaning: "交付", example: "", scenario_id: "", kind: "word",
     mastered: false, created_at: "2026-11-25T10:00:00.000021" };
   let round: WordRetestRound = { id: "resume-retry", words: 1, sentences: 0, familiar: 0, uncertain: 0,
     forgot: 0, skipped: 0, next_item: { position: 0, word } };
   vi.mocked(getWordRetest).mockImplementation(async () => ({ round, words: 1, sentences: 0, unadded_scene: 0 }));
-  vi.mocked(rateWordRetest).mockImplementation(async () => round = { ...round, uncertain: 1, next_item: null });
+  vi.mocked(rateWordRetest).mockImplementation(async (_id, _position, selected) =>
+    round = { ...round, [selected]: 1, next_item: null });
 
   const user = userEvent.setup();
   const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
@@ -41,8 +51,11 @@ it("restores the second attempt after reopening the same retest item", async () 
   render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
   await user.type(screen.getByLabelText("输入英文"), "delivery{Enter}");
+  expect(rateWordRetest).not.toHaveBeenCalled();
+  expect(screen.getByText("建议：模糊")).toBeVisible();
+  await user.click(await screen.findByRole("button", { name: `标记为${label}` }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
-  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("resume-retry", 0, "uncertain");
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("resume-retry", 0, rating, newWordSnapshot);
 });
 
 it("replays a failed retest save on reopening without accepting a replacement answer", async () => {
@@ -58,18 +71,75 @@ it("replays a failed retest save on reopening without accepting a replacement an
   const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
   const view = render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   expect(await screen.findByRole("button", { name: "重试保存" })).toBeVisible();
   view.unmount();
 
+  round = { ...round, next_item: { position: 0, word: { ...word, familiarity: "familiar", last_reviewed: "2026-11-26" } } };
   render(component);
   expect(await screen.findByText(word.text)).toBeVisible();
   expect(screen.queryByRole("heading", { name: "重测完成" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
   expect(screen.queryByRole("textbox", { name: "输入英文" })).not.toBeInTheDocument();
-  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([["resume-save", 0, "forgot"], ["resume-save", 0, "forgot"]]);
+  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
+    ["resume-save", 0, "forgot", newWordSnapshot], ["resume-save", 0, "forgot", newWordSnapshot],
+  ]);
+});
+
+it("restores an old retest rating without deriving a new snapshot from the reopened item", async () => {
+  const word: Word = { id: 23, text: "delivery", meaning: "交付", example: "", scenario_id: "", kind: "word",
+    mastered: false, created_at: "2026-11-25T10:00:00.000023", last_reviewed: "2026-11-26" };
+  const round: WordRetestRound = { id: "legacy-save", words: 1, sentences: 0, familiar: 0, uncertain: 0,
+    forgot: 0, skipped: 0, next_item: { position: 0, word } };
+  let current = round;
+  vi.mocked(getWordRetest).mockImplementation(async () => ({ round: current, words: 1, sentences: 0, unadded_scene: 0 }));
+  vi.mocked(rateWordRetest).mockImplementation(async () => current = { ...round, uncertain: 1, next_item: null });
+  const user = userEvent.setup();
+  const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
+  const view = render(component);
+  await user.click(await screen.findByRole("button", { name: "继续重测" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  const marker = Object.keys(localStorage).find(key => key.startsWith("spoken-word-retest:"));
+  expect(marker).toBeDefined();
+  localStorage.setItem(marker!, "uncertain");
+  view.unmount();
+
+  render(component);
+  expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith(round.id, 0, "uncertain");
+});
+
+it("clears the rejected rating and presents the same item afresh if learning changed", async () => {
+  const word: Word = { id: 24, text: "delivery", meaning: "交付", example: "", scenario_id: "", kind: "word",
+    mastered: false, created_at: "2026-11-25T10:00:00.000024" };
+  const initial: WordRetestRound = { id: "changed-learning", words: 1, sentences: 0, familiar: 0, uncertain: 0,
+    forgot: 0, skipped: 0, next_item: { position: 0, word } };
+  const updated = { ...initial, next_item: { position: 0, word: { ...word, meaning: "交付货物",
+    familiarity: "familiar" as const, last_reviewed: "2026-11-26T10:00:00" } } };
+  const state = { round: initial, words: 1, sentences: 0, unadded_scene: 0 };
+  const completed = { ...updated, familiar: 1, confirmed_rating: "familiar" as const, next_item: null };
+  vi.mocked(getWordRetest).mockResolvedValueOnce(state).mockResolvedValueOnce({ ...state, round: updated })
+    .mockResolvedValue({ ...state, round: completed });
+  vi.mocked(rateWordRetest).mockRejectedValueOnce(new ApiError("这条收藏已更新", 409, "retest_word_changed"))
+    .mockResolvedValueOnce(completed);
+  const user = userEvent.setup();
+  render(<WordRetest onClose={vi.fn()} onFocus={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "继续重测" }));
+  await confirmForgottenAssessment(user);
+
+  expect(await screen.findByText("交付货物")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("请重新作答");
+  expect(screen.getByLabelText("输入英文")).toHaveValue("");
+  expect(screen.queryByText(/立即再试/)).not.toBeInTheDocument();
+  expect(screen.queryByText(word.text)).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("输入英文"), "delivery{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
+  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
+    [initial.id, 0, "forgot", { learning: true, last_reviewed: null }],
+    [initial.id, 0, "familiar", { learning: false, last_reviewed: "2026-11-26T10:00:00" }],
+  ]);
 });
 
 it("keeps the current retry when an older tab records a miss on a stale item", async () => {
@@ -98,8 +168,9 @@ it("keeps the current retry when an older tab records a miss on a stale item", a
   render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
   await user.type(screen.getByLabelText("输入英文"), "delivery{Enter}");
+  await user.click(await screen.findByRole("button", { name: "标记为模糊" }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
-  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("stale-tab", 1, "uncertain");
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("stale-tab", 1, "uncertain", newWordSnapshot);
 });
 
 it("reuses the confirmed grade when the opening read returns an older snapshot", async () => {
@@ -120,8 +191,7 @@ it("reuses the confirmed grade when the opening read returns an older snapshot",
   const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
   const view = render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   expect(rateWordRetest).toHaveBeenCalledTimes(1);
   view.unmount();
 
@@ -133,7 +203,7 @@ it("reuses the confirmed grade when the opening read returns an older snapshot",
   await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
   expect(screen.queryByRole("textbox", { name: "输入英文" })).not.toBeInTheDocument();
-  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("read-race", 0, "forgot");
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("read-race", 0, "forgot", newWordSnapshot);
 });
 
 it.each([true, false])("only reveals a lost-response correction with exact confirmation (%s)", async confirmed => {
@@ -153,8 +223,7 @@ it.each([true, false])("only reveals a lost-response correction with exact confi
   const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
   const view = render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   expect(await screen.findByRole("button", { name: "重试保存" })).toBeVisible();
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   view.unmount();
@@ -166,7 +235,9 @@ it.each([true, false])("only reveals a lost-response correction with exact confi
   }
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
-  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([["lost-correction", 0, "forgot"], ["lost-correction", 0, "forgot"]]);
+  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
+    ["lost-correction", 0, "forgot", newWordSnapshot], ["lost-correction", 0, "forgot", newWordSnapshot],
+  ]);
 });
 
 it("restores a confirmed correction closed before continuing and clears it after Next", async () => {
@@ -183,8 +254,7 @@ it("restores a confirmed correction closed before continuing and clears it after
   const component = <WordRetest onClose={vi.fn()} onFocus={vi.fn()} />;
   const live = render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   expect(await screen.findByText(word.text)).toBeVisible();
   live.unmount();
 
@@ -198,7 +268,7 @@ it("restores a confirmed correction closed before continuing and clears it after
   render(component);
   expect(await screen.findByRole("heading", { name: "重测完成" })).toBeVisible();
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
-  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("closed-correction", 0, "forgot");
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("closed-correction", 0, "forgot", newWordSnapshot);
 });
 
 it("advances without revealing a deleted expression when an older server reports another item's miss", async () => {
@@ -215,8 +285,7 @@ it("advances without revealing a deleted expression when an older server reports
   const user = userEvent.setup();
   render(<WordRetest onClose={vi.fn()} onFocus={vi.fn()} />);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
 
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   expect(await screen.findByText(next.meaning)).toBeVisible();
@@ -250,8 +319,7 @@ it("settles an offline review before the newer retest instead of replaying it ov
   const user = userEvent.setup();
   render(<WordRetest onClose={vi.fn()} onFocus={vi.fn()} />);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   const retry = await screen.findByRole("button", { name: "重试保存" });
   expect(applied).toEqual([]);
 
@@ -286,9 +354,13 @@ it("previews the scope, retries one rating, and resumes with the next saved item
   expect(screen.queryByText("quotation")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.type(screen.getByLabelText("输入英文"), "quotation{Enter}");
+  await user.click(await screen.findByRole("button", { name: "标记为模糊" }));
   await user.click(await screen.findByRole("button", { name: "重试保存" }));
   expect(await screen.findByText(second.meaning)).toBeVisible();
-  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([["round-1", 0, "uncertain"], ["round-1", 0, "uncertain"]]);
+  const masteredSnapshot = { learning: false, last_reviewed: null };
+  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
+    ["round-1", 0, "uncertain", masteredSnapshot], ["round-1", 0, "uncertain", masteredSnapshot],
+  ]);
   view.unmount();
   render(component);
   expect(await screen.findByText("已测 1 / 2 条")).toBeVisible();
@@ -318,7 +390,7 @@ it("skips a collection without a usable prompt without adding a grade", async ()
 
 it("resumes server-ordered reinforcement and preserves the assessed totals", async () => {
   const word: Word = { id: 5, text: "delivery", meaning: "交付", example: "", scenario_id: "", kind: "word",
-    mastered: false, created_at: "2026-11-25T10:00:00.000005" };
+    mastered: false, created_at: "2026-11-25T10:00:00.000005", familiarity: "familiar", last_reviewed: "2026-11-26T10:00:00" };
   const earlier = { ...word, id: 6, text: "quotation", meaning: "报价" };
   let round: WordRetestRound = { id: "tail-round", words: 4, sentences: 0, familiar: 1, uncertain: 1,
     forgot: 1, skipped: 0, next_item: { position: 3, word, phase: "assessment" } };
@@ -333,8 +405,7 @@ it("resumes server-ordered reinforcement and preserves the assessed totals", asy
   const component = <WordRetest onClose={vi.fn()} onFocus={onFocus} />;
   const view = render(component);
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
-  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await confirmForgottenAssessment(user);
   await user.click(await screen.findByRole("button", { name: "下一条" }));
 
   expect(await screen.findByText("已测 4 / 4 条")).toBeVisible();
@@ -361,7 +432,8 @@ it("resumes server-ordered reinforcement and preserves the assessed totals", asy
   await user.click(results.getByRole("button", { name: "查看模糊的表达" }));
   expect(onFocus.mock.calls).toEqual([["forgot"], ["uncertain"]]);
   expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
-    ["tail-round", 3, "forgot"], ["tail-round", 3, "reinforced"], ["tail-round", 1, "reinforced"],
+    ["tail-round", 3, "forgot", { learning: false, last_reviewed: "2026-11-26T10:00:00" }],
+    ["tail-round", 3, "reinforced"], ["tail-round", 1, "reinforced"],
   ]);
 });
 
@@ -476,7 +548,7 @@ it("does not reveal a delayed reinforcement result already acknowledged in anoth
 
 it("waits for a saved correction to be read before showing deferred retest results", async () => {
   const word: Word = { id: 7, text: "delivery", meaning: "交付", example: "", scenario_id: "", kind: "word",
-    mastered: false, created_at: "2026-11-25T10:00:00.000007" };
+    mastered: false, created_at: "2026-11-25T10:00:00.000007", familiarity: "familiar", last_reviewed: "2026-11-26T10:00:00" };
   const initial: WordRetestRound = { id: "deferred-round", words: 1, sentences: 0, familiar: 0, uncertain: 0,
     forgot: 0, skipped: 0, next_item: { position: 0, word } };
   const completed = { ...initial, forgot: 1, confirmed_rating: "forgot" as const, reinforcement_deferred: 1, next_item: null };
@@ -490,9 +562,16 @@ it("waits for a saved correction to be read before showing deferred retest resul
   await user.click(await screen.findByRole("button", { name: "继续重测" }));
   await user.click(screen.getByRole("button", { name: "想不起来" }));
   await user.click(screen.getByRole("button", { name: "想不起来" }));
+  const defer = await screen.findByRole("button", { name: "稍后再练" });
+  expect(rateWordRetest).not.toHaveBeenCalled();
+  await user.click(defer);
+  const confirm = await screen.findByRole("button", { name: "标记为遗忘" });
+  expect(rateWordRetest).not.toHaveBeenCalled();
+  await user.click(confirm);
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "下一条" })).not.toBeInTheDocument();
-  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("deferred-round", 0, "forgot");
+  expect(rateWordRetest).toHaveBeenCalledExactlyOnceWith("deferred-round", 0, "forgot",
+    { learning: false, last_reviewed: "2026-11-26T10:00:00" });
 
   await act(async () => finishSave(completed));
   expect(await screen.findByText(word.text)).toBeVisible();
@@ -500,6 +579,16 @@ it("waits for a saved correction to be read before showing deferred retest resul
   await user.click(screen.getByRole("button", { name: "下一条" }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toHaveFocus();
   expect(screen.getByText("有 1 条遗忘表达安排在定级 30 分钟后复习。")).toBeVisible();
+});
+
+it("reports learning-pending retest items without promising a time for their review", async () => {
+  vi.mocked(getWordRetest).mockResolvedValue({ words: 2, sentences: 0, unadded_scene: 0, round: {
+    id: "pending-round", words: 2, sentences: 0, familiar: 0, uncertain: 1, forgot: 1, skipped: 0,
+    learning_pending_count: 2, reinforcement_deferred: 0, next_item: null,
+  } });
+  render(<WordRetest onClose={vi.fn()} onFocus={vi.fn()} />);
+  expect(await screen.findByText("有 2 条表达仍在待学习，确认熟悉后会安排复习。")).toBeVisible();
+  expect(screen.queryByText(/30 分钟/)).not.toBeInTheDocument();
 });
 
 it("keeps completed counts separate from the next scope and updates totals with scene bookmarks", async () => {
@@ -533,9 +622,15 @@ it("keeps motion paused across questions and focuses the completed result", asyn
   await user.click(screen.getByRole("button", { name: "暂停场景动效" }));
   expect(screen.getByRole("button", { name: "播放场景动效" })).toBeVisible();
   await user.type(screen.getByLabelText("输入英文"), "quotation{Enter}");
+  const confirm = await screen.findByRole("button", { name: "标记为熟悉" });
+  expect(rateWordRetest).not.toHaveBeenCalled();
+  await user.click(confirm);
   expect(await screen.findByText(second.meaning)).toBeVisible();
   expect(screen.getByRole("button", { name: "播放场景动效" })).toBeVisible();
   await user.type(screen.getByLabelText("输入英文"), "delivery{Enter}");
+  await user.click(await screen.findByRole("button", { name: "标记为熟悉" }));
   expect(await screen.findByRole("heading", { name: "重测完成" })).toHaveFocus();
-  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([["motion-round", 0, "familiar"], ["motion-round", 1, "familiar"]]);
+  expect(vi.mocked(rateWordRetest).mock.calls).toEqual([
+    ["motion-round", 0, "familiar", newWordSnapshot], ["motion-round", 1, "familiar", newWordSnapshot],
+  ]);
 });

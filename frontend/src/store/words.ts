@@ -7,7 +7,7 @@ import {
   deleteWord, deleteWordTopic, fillWordDefinition, getWords, getWordTopics, patchWord, patchWordTopic,
   patchWordDefinition, patchWordTopicGroup, postWord, postWordTopic, rateWordRetest, reviewWord,
   type ReviewChoice, type Word, type WordCreate, type WordDefinitionEdit, type WordRetestRating, type WordRetestRound,
-  type WordReviewActivity,
+  type WordRetestLearningSnapshot, type WordReviewActivity,
 } from "../lib/api";
 let tempSeq = -1;
 let ownerGeneration = 0;
@@ -68,13 +68,15 @@ function scopeIsCurrent(scope: ReviewScope): boolean {
 function assertReviewScope(scope: ReviewScope) {
   if (!scopeIsCurrent(scope)) throw new DOMException("Owner changed", "AbortError");
 }
-type RetestAction = WordRetestRating | "second_attempt";
+type RetestRatingIntent = { rating: WordRetestRating; learningSnapshot?: WordRetestLearningSnapshot };
+type RetestProgress = RetestRatingIntent | { rating: "second_attempt"; learningSnapshot?: never };
 const retestStoragePrefix = (owner: string) => `spoken-word-retest:${encodeURIComponent(owner)}:`;
 const retestStorageKey = (owner: string, word: WordIdentity, roundId: string, position: number, phase: "assessment" | "reinforcement") =>
   retestStoragePrefix(owner) + JSON.stringify([roundId, position, phase, word.id, word.created_at]);
 export type RetestFeedback = { title: string; detail: string; reference: string };
 type RetestCorrectionTarget = { roundId: string; position: number; word: Pick<WordIdentity, "id" | "created_at">; rating?: "reinforced" };
-export type RetestCorrection = RetestCorrectionTarget & { word: WordIdentity; confirmed: boolean; feedback?: RetestFeedback };
+export type RetestCorrection = RetestCorrectionTarget & { word: WordIdentity; confirmed: boolean; feedback?: RetestFeedback;
+  learningSnapshot?: WordRetestLearningSnapshot };
 const correctionPrefix = (owner: string) => `spoken-word-retest-correction:${encodeURIComponent(owner)}:`;
 const correctionKey = (owner: string, { roundId, position, word, rating }: RetestCorrectionTarget) =>
   correctionPrefix(owner) + JSON.stringify([roundId, position, word.id, word.created_at, ...(rating ? [rating] : [])]);
@@ -86,9 +88,24 @@ function requireRetestScope(): ReviewScope {
   return scope;
 }
 
-function retestAction(action: string | null | undefined): RetestAction | undefined {
-  if (action === "second_attempt" || action === "familiar" || action === "uncertain" ||
-      action === "forgot" || action === "unavailable" || action === "reinforced") return action;
+function isRetestRating(value: unknown): value is WordRetestRating {
+  return value === "familiar" || value === "uncertain" || value === "forgot" || value === "unavailable" || value === "reinforced";
+}
+
+function isLearningSnapshot(value: unknown): value is WordRetestLearningSnapshot {
+  return !!value && typeof value === "object" && "learning" in value && typeof value.learning === "boolean"
+    && "last_reviewed" in value && (value.last_reviewed === null || typeof value.last_reviewed === "string");
+}
+
+function readRetestProgress(raw?: string | null): RetestProgress | undefined {
+  // Existing clients stored a rating or second-attempt marker as a bare string.
+  if (raw === "second_attempt" || isRetestRating(raw)) return { rating: raw };
+  if (!raw) return;
+  try {
+    const intent = JSON.parse(raw) as Partial<RetestRatingIntent> | null;
+    if (isRetestRating(intent?.rating) && isLearningSnapshot(intent.learningSnapshot))
+      return { rating: intent.rating, learningSnapshot: intent.learningSnapshot };
+  } catch { /* Ignore malformed local progress. */ }
 }
 
 function clearRetestProgress(key: string, expected: string) {
@@ -120,7 +137,8 @@ function readRetestCorrectionEntries(owner: string) {
       const validFeedback = entry.rating === "reinforced"
         ? typeof feedback?.title === "string" && typeof feedback.detail === "string" && typeof feedback.reference === "string"
         : feedback === undefined;
-      if (typeof entry.confirmed === "boolean" && typeof entry.word.text === "string" && validFeedback)
+      if (typeof entry.confirmed === "boolean" && typeof entry.word.text === "string" && validFeedback &&
+          (entry.learningSnapshot === undefined || isLearningSnapshot(entry.learningSnapshot)))
         receipts.push({ key, raw, roundId: entry.roundId, correction: entry as RetestCorrection });
     } catch { /* Ignore malformed local progress. */ }
   }
@@ -166,28 +184,29 @@ export function captureRetestProgress() {
     const value = localStorage.getItem(key);
     if (value !== null) before.set(key, value);
   }
-  return (round: WordRetestRound | null): RetestAction | undefined => {
+  return (round: WordRetestRound | null): RetestProgress | undefined => {
     assertReviewScope(scope);
     const item = round?.next_item;
     const current = round && item ? retestStorageKey(scope.owner, item.word, round.id, item.position, item.phase ?? "assessment") : null;
     // Only discard receipts that were already present before the authoritative read.
     for (const [key, value] of before) if (key !== current) clearRetestProgress(key, value);
     // An in-flight save can clear its receipt after the GET took its snapshot.
-    return current ? retestAction(localStorage.getItem(current) ?? before.get(current)) : undefined;
+    return current ? readRetestProgress(localStorage.getItem(current) ?? before.get(current)) : undefined;
   };
 }
 
-function writeRetestProgress<Action extends RetestAction>(key: string, action: Action): Action | WordRetestRating {
-  const existing = retestAction(localStorage.getItem(key));
-  if (existing && existing !== "second_attempt") return existing;
-  const next = action === "familiar" && existing === "second_attempt" ? "uncertain" : action;
-  if (existing !== next) localStorage.setItem(key, next);
-  return next;
+function writeRetestProgress<Progress extends RetestProgress>(key: string, progress: Progress) {
+  const raw = localStorage.getItem(key);
+  const existing = readRetestProgress(raw);
+  if (raw && existing && existing.rating !== "second_attempt") return { progress: existing, raw };
+  const next = progress.learningSnapshot ? JSON.stringify(progress) : progress.rating;
+  if (raw !== next) localStorage.setItem(key, next);
+  return { progress, raw: next };
 }
 
 export function saveRetestFirstMiss(word: Word, roundId: string, position: number) {
   const scope = requireRetestScope();
-  writeRetestProgress(retestStorageKey(scope.owner, word, roundId, position, "assessment"), "second_attempt");
+  writeRetestProgress(retestStorageKey(scope.owner, word, roundId, position, "assessment"), { rating: "second_attempt" });
 }
 
 const reviewStoragePrefix = (owner: string) => `spoken-word-rating:${encodeURIComponent(owner)}:`;
@@ -212,7 +231,7 @@ function readReviewIntents(owner: string): ReviewIntent[] {
           typeof item.created_at === "string" && typeof item.text === "string" &&
           typeof item.key === "string" && reviewStorageKey(owner, item.key) === key &&
           typeof item.order === "number" && Number.isFinite(item.order) &&
-          (item.activity === undefined || item.activity === "learn" || item.activity === "due" || item.activity === "early") &&
+          (item.activity === undefined || item.activity === "learn" || item.activity === "learn_confirm" || item.activity === "due" || item.activity === "early") &&
           (typeof item.remembered === "boolean" || item.remembered === "uncertain")) {
         knownReviewStorageKeys.add(key);
         intents.push(item as ReviewIntent);
@@ -289,7 +308,8 @@ interface WordsState {
   remove: (id: number) => void;
   toggleMaster: (id: number) => void;
   review: (word: Word, remembered: ReviewChoice, intentId: string, activity?: WordReviewActivity) => Promise<void>;
-  rateRetest: (word: WordIdentity, roundId: string, position: number, rating: WordRetestRating, feedback?: RetestFeedback) => Promise<WordRetestRound>;
+  rateRetest: (word: WordIdentity, roundId: string, position: number, rating: WordRetestRating,
+    feedback?: RetestFeedback, learningSnapshot?: WordRetestLearningSnapshot) => Promise<WordRetestRound>;
   setTopic: (id: number, topic: string | null) => Promise<void>;
   editTopic: (source: string, target: string | null) => Promise<number>;
   refreshTopics: (signal?: AbortSignal) => Promise<void>;
@@ -348,6 +368,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         }
         return { confirmedReviewReceipts, ...(acknowledgedHere ? { words: s.words.map(word => sameWord(intent, word) ? {
           ...word, box: row.box, due_at: row.due_at, last_reviewed: row.last_reviewed, familiarity: row.familiarity,
+          learning_pending: row.learning_pending ?? word.learning_pending,
           mastered: optimisticMastery ? word.mastered : row.mastered,
         } : word) } : {}) };
       });
@@ -664,16 +685,18 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       }
       await replayReviews(word, scope, intentId);
     },
-    rateRetest: async (word, roundId, position, rating, feedback) => {
+    rateRetest: async (word, roundId, position, rating, feedback, learningSnapshot) => {
       const scope = requireRetestScope();
       const key = retestStorageKey(scope.owner, word, roundId, position, rating === "reinforced" ? "reinforcement" : "assessment");
       const requestKey = JSON.stringify([key, scope.generation, scope.auth]);
       const pending = inFlightRetests.get(requestKey);
       if (pending) return pending;
-      const action = writeRetestProgress(key, rating);
+      const { progress, raw } = writeRetestProgress(key, { rating, learningSnapshot });
+      const action = progress.rating;
       const correction: RetestCorrection | undefined = action === "forgot" || (action === "reinforced" && feedback) ? {
         roundId, position, word: { id: word.id, created_at: word.created_at, text: word.text }, confirmed: false,
         ...(action === "reinforced" ? { rating: action, feedback } : {}),
+        ...(progress.learningSnapshot ? { learningSnapshot: progress.learningSnapshot } : {}),
       } : undefined;
       const receipt = correction ? correctionKey(scope.owner, correction) : null;
       const pendingCorrection = correction ? JSON.stringify(correction) : "";
@@ -692,13 +715,14 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         assertReviewScope(scope);
         let result: WordRetestRound;
         try {
-          result = await rateWordRetest(roundId, position, action);
+          result = progress.learningSnapshot ? await rateWordRetest(roundId, position, action, progress.learningSnapshot)
+            : await rateWordRetest(roundId, position, action);
         } catch (error) {
           assertReviewScope(scope);
-          if (receipt && error && typeof error === "object" && "status" in error &&
-              (error.status === 404 || error.status === 409)) {
-            clearRetestProgress(receipt, pendingCorrection);
-            clearRetestProgress(key, action);
+          if (error && typeof error === "object" && "status" in error && (error.status === 404 || error.status === 409)) {
+            const staleSnapshot = error.status === 409 && "code" in error && error.code === "retest_word_changed";
+            if (receipt) clearRetestProgress(receipt, pendingCorrection);
+            if (receipt || staleSnapshot) clearRetestProgress(key, raw);
           }
           throw error;
         }
@@ -710,7 +734,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
               localStorage.setItem(receipt, JSON.stringify({ ...correction, confirmed: true }));
           } catch { /* The successful response can still show the correction. */ }
         } else if (receipt) clearRetestProgress(receipt, pendingCorrection);
-        clearRetestProgress(key, action);
+        clearRetestProgress(key, raw);
         return result;
       });
       inFlightRetests.set(requestKey, request);

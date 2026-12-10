@@ -1,6 +1,18 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { getWordRetest, savePractice, reviewWord, postSession, rateWordRetest, startWordRetest } from "./api";
+import { getWordRetest, getWords, readGuestHistory, savePractice, reviewWord, postSession, rateWordRetest, startWordRetest } from "./api";
 afterEach(() => vi.unstubAllGlobals());
+
+it("opts vocabulary reads and writes into the learning-aware response", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("[]"));
+  vi.stubGlobal("fetch", fetcher);
+
+  await getWords();
+  await reviewWord(1, false);
+  await readGuestHistory("guest", new AbortController().signal);
+
+  expect(fetcher.mock.calls.map(([url, init]) => [url.includes("/api/words"), new Headers(init.headers).get("X-Word-Learning")]))
+    .toEqual([[true, "1"], [true, "1"], [false, null], [false, null], [true, "1"]]);
+});
 it("uses keepalive only for an explicitly exiting session within the UTF-8 byte budget", async () => {
   const calls: RequestInit[] = [];
   vi.stubGlobal("fetch", async (_url:string, init:RequestInit) => { calls.push(init); return new Response("{}"); });
@@ -63,19 +75,20 @@ it("sends the activity only for an explicitly scoped word review", async () => {
   ]);
 });
 
-it("opts into spaced retests while queuing reinforcement only for forgotten assessments", async () => {
+it("sends assessment snapshots and preserves legacy retest payloads", async () => {
   const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
   vi.stubGlobal("fetch", fetcher);
 
-  await rateWordRetest("round", 0, "familiar");
-  await rateWordRetest("round", 1, "uncertain");
+  await rateWordRetest("round", 0, "familiar", { learning: true, last_reviewed: null });
+  await rateWordRetest("round", 1, "uncertain", { learning: false, last_reviewed: "2026-11-25T10:00:00.000001" });
   await rateWordRetest("round", 2, "forgot");
   await rateWordRetest("round", 3, "unavailable");
   await rateWordRetest("round", 2, "reinforced");
 
   expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
-    { rating: "familiar", spaced: true },
-    { rating: "uncertain", spaced: true },
+    { rating: "familiar", spaced: true, learning_snapshot: { learning: true, last_reviewed: null } },
+    { rating: "uncertain", spaced: true,
+      learning_snapshot: { learning: false, last_reviewed: "2026-11-25T10:00:00.000001" } },
     { rating: "forgot", followup: true, spaced: true },
     { rating: "unavailable", spaced: true },
     { rating: "reinforced", spaced: true },

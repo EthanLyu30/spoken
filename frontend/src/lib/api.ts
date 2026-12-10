@@ -466,12 +466,17 @@ export function endOwnerTransition(): void {
   completeOwnerTransition("failed", undefined, "registration ended without a confirmed owner");
 }
 
+function wordLearningHeader(path: string): Record<string, string> {
+  return /^\/api\/words(?:[/?]|$)/.test(path) ? { "X-Word-Learning": "1" } : {};
+}
+
 function headersForStored(record: StoredOwnerWrite, token: string): Record<string, string> {
   return {
     ...record.headers,
     "Content-Type": "application/json",
     "X-Client-Id": record.guestId,
     "X-Timezone": deviceTimezone(),
+    ...wordLearningHeader(record.path),
     Authorization: `Bearer ${token}`,
   };
 }
@@ -739,6 +744,7 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
     credentials: publicRead ? "omit" : init?.credentials,
     headers: {
       ...ownerHeaders,
+      ...wordLearningHeader(route),
       ...traceHeaders(init?.signal),
       ...(init?.headers as Record<string, string> | undefined),
     },
@@ -1552,6 +1558,7 @@ export interface Word {
   source?: WordSource | null;
   topic?: string | null;
   familiarity?: "familiar" | "uncertain" | "forgot" | null;
+  learning_pending?: boolean;
   kind: string; // "word" | "sentence"
   mastered: boolean;
   created_at: string;
@@ -1568,7 +1575,7 @@ export function getWords(signal?: AbortSignal): Promise<Word[]> {
 export async function readGuestHistory(guestId: string, signal: AbortSignal) {
   async function list<T>(path: string): Promise<T[]> {
     const response = await fetch(BASE_URL + path, {
-      headers: { "X-Client-Id": guestId },
+      headers: { "X-Client-Id": guestId, ...wordLearningHeader(path) },
       credentials: "omit",
       cache: "no-store",
       signal: withTimeout(signal, 12_000),
@@ -1605,8 +1612,9 @@ export function getDueWords(kind?: string, signal?: AbortSignal): Promise<Word[]
 }
 
 export type ReviewChoice = boolean | "uncertain";
-export type WordReviewActivity = "learn" | "due" | "early";
+export type WordReviewActivity = "learn" | "learn_confirm" | "due" | "early";
 export type WordRetestRating = "familiar" | "uncertain" | "forgot" | "unavailable" | "reinforced";
+export type WordRetestLearningSnapshot = { learning: boolean; last_reviewed: string | null };
 
 export interface WordRetestRound {
   id: string;
@@ -1618,6 +1626,7 @@ export interface WordRetestRound {
   skipped: number;
   reinforcement_remaining?: number;
   reinforcement_deferred?: number;
+  learning_pending_count?: number;
   confirmed_rating?: WordRetestRating | null;
   next_item: { position: number; word: Word; phase?: "assessment" | "reinforcement" } | null;
 }
@@ -1639,9 +1648,12 @@ export function startWordRetest(includeScene: boolean, replaceId?: string): Prom
   });
 }
 
-export function rateWordRetest(id: string, position: number, rating: WordRetestRating): Promise<WordRetestRound> {
+export function rateWordRetest(id: string, position: number, rating: WordRetestRating,
+  learningSnapshot?: WordRetestLearningSnapshot): Promise<WordRetestRound> {
+  const assessmentSnapshot = rating === "unavailable" || rating === "reinforced" ? undefined : learningSnapshot;
   return request(`/api/words/retest/${encodeURIComponent(id)}/items/${position}`, {
-    method: "PATCH", body: JSON.stringify({ rating, spaced: true, followup: rating === "forgot" ? true : undefined }),
+    method: "PATCH", body: JSON.stringify({ rating, spaced: true, learning_snapshot: assessmentSnapshot,
+      followup: rating === "forgot" ? true : undefined }),
   });
 }
 

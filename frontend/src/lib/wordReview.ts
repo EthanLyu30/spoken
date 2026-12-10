@@ -93,3 +93,7 @@ export function familiarityOf(word: Word) {
   if (word.box) return "familiar";
   return word.last_reviewed ? "forgot" : "new";
 }
+
+export function isLearningWord(word: Word): boolean {
+  return word.learning_pending === true || familiarityOf(word) === "new";
+}

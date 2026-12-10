@@ -241,6 +241,8 @@
 .wordbag-question .wordbag-card-mode p { font-size: .8125rem; color: var(--muted); }
 .wordbag-question .wordbag-card-mode p:first-child { color: var(--coral-deep); font-weight: 750; }
 .wordbag-review-output .wordbag-review-prompt { color: var(--ink); font-size: clamp(19px, 3vw, 28px); font-weight: 750; line-height: 1.45; }
+.wordbag-guided-scaffold { width: 100%; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); }
+.wordbag-guided-error { color: var(--coral-deep); font-size: .875rem; }
 .wordbag-review-output label { width: 100%; text-align: left; }
 .wordbag-review-output input { width: 100%; min-width: 0; min-height: 46px; font-size: 1rem; }
 .wordbag-review-output input:disabled { opacity: .65; }
