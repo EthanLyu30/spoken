@@ -109,8 +109,9 @@ def _words(db: Session, owner: str) -> list[dict[str, Any]]:
             "mastered": bool(word.mastered),
             "created_at": _iso(word.created_at),
             # Spaced-repetition state, mirroring the word-bag API.
+            "learning_pending": word.learning_pending,
             "box": word.box,
-            "due_at": _iso(word.due_at),
+            "due_at": None if word.learning_pending else _iso(word.due_at),
             "last_reviewed": _iso(word.last_reviewed),
         }
         for word in rows

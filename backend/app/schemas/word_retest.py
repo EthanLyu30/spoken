@@ -14,10 +14,16 @@ class StartRetest(BaseModel):
     spaced: bool = False
 
 
+class RetestLearningSnapshot(BaseModel):
+    learning: bool
+    last_reviewed: str | None = Field(min_length=1, max_length=40)
+
+
 class RetestRating(BaseModel):
     rating: Rating
     followup: bool = False
     spaced: bool = False
+    learning_snapshot: RetestLearningSnapshot | None = None
 
 
 class RetestItem(BaseModel):
@@ -36,6 +42,7 @@ class RetestRound(BaseModel):
     skipped: int = 0
     reinforcement_remaining: int = 0
     reinforcement_deferred: int = 0
+    learning_pending_count: int = 0
     next_item: RetestItem | None = None
     confirmed_rating: Rating | None = None
 

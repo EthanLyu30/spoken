@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -31,6 +31,7 @@ class WordEntry(Base):
     mastered: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
     # --- spaced repetition (Leitner) ---
+    learning_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     box: Mapped[int] = mapped_column(Integer, default=0)
     due_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
     last_reviewed: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -61,6 +61,7 @@ def _migrate_sqlite() -> None:
             "familiarity": "ALTER TABLE words ADD COLUMN familiarity VARCHAR(16)",
             "source": "ALTER TABLE words ADD COLUMN source JSON",
             "review_translation": "ALTER TABLE words ADD COLUMN review_translation TEXT",
+            "learning_pending": "ALTER TABLE words ADD COLUMN learning_pending BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "sessions": {"client_id": f"ALTER TABLE sessions {_CID}"},
         "practice_records": {"client_id": f"ALTER TABLE practice_records {_CID}"},
@@ -136,6 +137,8 @@ def _migrate_word_topics() -> None:
             conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS source JSON")
         if "review_translation" not in words:
             conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS review_translation TEXT")
+        if "learning_pending" not in words:
+            conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS learning_pending BOOLEAN NOT NULL DEFAULT FALSE")
         if getattr(words["text"], "length", None) == 128:
             conn.exec_driver_sql("ALTER TABLE words ALTER COLUMN text TYPE VARCHAR(600)")
         if getattr(events["word_text"], "length", None) == 128:

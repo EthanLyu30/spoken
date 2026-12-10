@@ -143,6 +143,19 @@ def _walk_values(value) -> Iterator[object]:
         yield value
 
 
+def test_export_preserves_pending_learning_without_showing_an_inactive_due_date(seeded):
+    db, alice, _bob = seeded
+    db.add(WordEntry(client_id=f"u:{alice.id}", text="pending-word", meaning="待学习",
+                     familiarity="uncertain", learning_pending=True, due_at=BASE))
+    db.commit()
+
+    words = {entry["text"]: entry for entry in build_account_export(db, alice)["words"]}
+    assert words["pending-word"]["learning_pending"] is True
+    assert words["pending-word"]["familiarity"] == "uncertain"
+    assert words["pending-word"]["due_at"] is None
+    assert words["alice-word"]["due_at"] == "2026-01-01T12:00:00Z"
+
+
 def test_export_contains_only_the_authenticated_account(seeded):
     db, alice, _bob = seeded
 

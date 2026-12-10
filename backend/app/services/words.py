@@ -337,6 +337,7 @@ def list_due(db: Session, client_id: str, kind: str | None = None) -> list[WordE
         WordEntry.client_id == client_id,
         or_(WordEntry.due_at.is_(None), WordEntry.due_at <= now),
         WordEntry.mastered.is_(False),
+        WordEntry.learning_pending.is_(False),
         or_(WordEntry.last_reviewed.is_not(None), WordEntry.familiarity.is_not(None), WordEntry.box > 0),
     )
     if kind:
@@ -345,11 +346,19 @@ def list_due(db: Session, client_id: str, kind: str | None = None) -> list[WordE
 
 
 class WordChanged(ValueError):
-    """The request does not identify the current incarnation of the word."""
+    """The word was replaced or is no longer eligible for the requested activity."""
 
 
 class WordTopicChanged(ValueError):
     """An explicit save target was removed or renamed."""
+
+
+def _is_unrated(entry: WordEntry) -> bool:
+    return entry.last_reviewed is None and entry.familiarity is None and (entry.box or 0) == 0
+
+
+def can_confirm_learning(entry: WordEntry) -> bool:
+    return entry.learning_pending or (not entry.mastered and _is_unrated(entry))
 
 
 def review_word(db: Session, entry: WordEntry, remembered: bool,
@@ -397,7 +406,7 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
     legacy_fingerprint = None
     if activity is not None:
         # Older servers ignored the public activity field during a rolling deploy.
-        if client_request_id is not None and activity != "retest":
+        if client_request_id is not None and activity not in ("retest", "learn_confirm"):
             legacy_fingerprint = request_receipts.payload_hash(identity)
         identity["activity"] = activity
     fingerprint = request_receipts.payload_hash(identity)
@@ -415,33 +424,45 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
     except Exception:
         db.rollback()
         raise
-    now = datetime.utcnow()
     box = entry.box or 0
-    future_due = entry.due_at if activity is not None and entry.due_at is not None and entry.due_at > now else None
-    if uncertain:
-        box = max(0, box - 1)
-        due_at = now + timedelta(hours=12)
-        if future_due is not None:
-            due_at = min(due_at, future_due)
-        entry.familiarity = "uncertain"
-    elif remembered:
-        max_box = len(SRS_INTERVALS_DAYS) - 1
-        first_rating = entry.last_reviewed is None and entry.familiarity is None and box == 0
-        if activity is None or first_rating or (activity == "due" and future_due is None):
-            box = min(box + 1, max_box)
-            future_due = None
-        interval_days = max(1, SRS_INTERVALS_DAYS[min(box, max_box)])
-        due_at = future_due or now + timedelta(days=interval_days)
-        entry.familiarity = "familiar"
-    else:
-        box = 0
-        due_at = now + timedelta(minutes=30 if activity is not None else 0)
-        entry.familiarity = "forgot"
-    if activity is not None and entry.familiarity != "familiar":
-        entry.mastered = False
-    entry.box = box
-    entry.last_reviewed = now
-    entry.due_at = due_at
+    if activity == "learn_confirm" and not can_confirm_learning(entry):
+        db.rollback()
+        raise WordChanged("这条收藏已进入复习，请返回列表重新打开。")
+
+    now = datetime.utcnow()
+    familiarity = "uncertain" if uncertain else "familiar" if remembered else "forgot"
+    if activity == "learn_confirm":
+        entry.last_reviewed = now
+        entry.learning_pending = familiarity != "familiar"
+        if entry.learning_pending:
+            entry.box = 0
+            entry.mastered = False
+        else:
+            entry.box = 1
+            entry.due_at = now + timedelta(days=SRS_INTERVALS_DAYS[1])
+    elif not entry.learning_pending:
+        future_due = entry.due_at if activity is not None and entry.due_at is not None and entry.due_at > now else None
+        if uncertain:
+            box = max(0, box - 1)
+            due_at = now + timedelta(hours=12)
+            if future_due is not None:
+                due_at = min(due_at, future_due)
+        elif remembered:
+            max_box = len(SRS_INTERVALS_DAYS) - 1
+            if activity is None or _is_unrated(entry) or (activity == "due" and future_due is None):
+                box = min(box + 1, max_box)
+                future_due = None
+            interval_days = max(1, SRS_INTERVALS_DAYS[min(box, max_box)])
+            due_at = future_due or now + timedelta(days=interval_days)
+        else:
+            box = 0
+            due_at = now + timedelta(minutes=30 if activity is not None else 0)
+        if activity is not None and familiarity != "familiar":
+            entry.mastered = False
+        entry.box = box
+        entry.last_reviewed = now
+        entry.due_at = due_at
+    entry.familiarity = familiarity
     try:
         db.flush()
         event = progress.record_event(db, entry.client_id, "word_reviewed", source_id=entry.id,

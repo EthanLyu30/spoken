@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.chat import get_client
 from app.core.deps import authenticated_user, get_client_id, get_optional_client_id, get_timezone
 from app.db import get_db
+from app.models.word import WordEntry
 from app.schemas.word import (
     Word, WordCreate, WordReview, WordTopicChange, WordTopicCreate, WordTranslation, WordTranslationGrade,
     WordTranslationPrompt, WordTranslationPromptRequest, WordUpdate,
@@ -23,6 +24,20 @@ from app.services.users import GuestAlreadyClaimed
 router = APIRouter(tags=["words"])
 
 
+def _word_learning_view(request: Request, response: Response) -> bool:
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers.add_vary_header("X-Word-Learning")
+    return request.headers.get("X-Word-Learning") == "1"
+
+
+def _word_view(entry: WordEntry | Word, learning_aware: bool) -> Word:
+    word = Word.model_validate(entry)
+    if word.learning_pending and not learning_aware:
+        # Older clients infer membership from these scheduling fields.
+        return word.model_copy(update={"familiarity": None, "last_reviewed": None, "box": 0})
+    return word
+
+
 @router.post("/words", response_model=Word, status_code=201)
 async def add_word(
     payload: WordCreate,
@@ -31,13 +46,14 @@ async def add_word(
     client: DeepSeekClient = Depends(get_client),
     client_id: str = Depends(get_client_id),
     timezone: str = Depends(get_timezone),
+    learning_aware: bool = Depends(_word_learning_view),
 ) -> Word:
     text = payload.text.strip()
     claim_aware = request.headers.get("X-Claim-Protocol") == "1" and not client_id.startswith("u:")
     # Idempotent: collecting the same text twice returns the existing entry.
     existing = repo.find_by_text(db, client_id, text)
     if existing is not None and not claim_aware:
-        return Word.model_validate(existing)
+        return _word_view(existing, learning_aware)
 
     meaning = payload.meaning.strip()
     example = payload.example.strip()
@@ -59,19 +75,21 @@ async def add_word(
         raise HTTPException(status_code=409, detail="guest_data_claimed") from exc
     except repo.WordTopicChanged as exc:
         raise HTTPException(status_code=409, detail={"code": "word_topic_changed", "message": str(exc)}) from exc
-    return Word.model_validate(entry)
+    return _word_view(entry, learning_aware)
 
 
 @router.get("/words", response_model=list[Word])
-def list_words(db: Session = Depends(get_db), client_id: str = Depends(get_client_id)) -> list[Word]:
-    return [Word.model_validate(w) for w in repo.list_words(db, client_id)]
+def list_words(db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
+               learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
+    return [_word_view(word, learning_aware) for word in repo.list_words(db, client_id)]
 
 
 @router.get("/words/due", response_model=list[Word])
 def list_due_words(
-    kind: str | None = None, db: Session = Depends(get_db), client_id: str = Depends(get_client_id)
+    kind: str | None = None, db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
+    learning_aware: bool = Depends(_word_learning_view),
 ) -> list[Word]:
-    return [Word.model_validate(w) for w in repo.list_due(db, client_id, kind)]
+    return [_word_view(word, learning_aware) for word in repo.list_due(db, client_id, kind)]
 
 
 @router.get("/words/retest", response_model=RetestState)
@@ -95,20 +113,23 @@ def rate_retest(retest_id: str, position: int, body: RetestRating, db: Session =
                 owner: str = Depends(get_client_id), timezone: str = Depends(get_timezone)) -> RetestRound:
     try:
         return word_retest.rate(db, owner, retest_id, position, body.rating, timezone,
-                               followup=body.followup, spaced=body.spaced)
+                               followup=body.followup, spaced=body.spaced, learning_snapshot=body.learning_snapshot)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except word_retest.RetestWordChanged as exc:
+        raise HTTPException(409, detail={"code": "retest_word_changed", "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
 
 @router.patch("/words/topics", response_model=list[Word])
-def update_topic_group(payload: WordTopicChange, response: Response, db: Session = Depends(get_db),
-                       owner: str = Depends(get_client_id)) -> list[Word]:
-    response.headers["Cache-Control"] = "private, no-store"
+def update_topic_group(payload: WordTopicChange, db: Session = Depends(get_db),
+                       owner: str = Depends(get_client_id),
+                       learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
     if not payload.source.strip():
         raise HTTPException(422, "请选择一个话题。")
-    return repo.change_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+    words = repo.change_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+    return [_word_view(word, learning_aware) for word in words]
 
 
 @router.get("/words/topics", response_model=list[str])
@@ -127,17 +148,20 @@ def create_topic(payload: WordTopicCreate, db: Session = Depends(get_db), owner:
 
 @router.delete("/words/topics", response_model=list[Word])
 def remove_topic(payload: WordTopicChange, db: Session = Depends(get_db),
-                 owner: str = Depends(get_client_id)) -> list[Word]:
+                 owner: str = Depends(get_client_id),
+                 learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
     try:
-        return repo.remove_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+        words = repo.remove_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return [_word_view(word, learning_aware) for word in words]
 
 
 @router.post("/words/{word_id}/definition", response_model=Word)
 async def define_saved_word(word_id: int, payload: WordTranslationPromptRequest, request: Request,
                             db: Session = Depends(get_db), owner: str = Depends(get_optional_client_id),
-                            client: DeepSeekClient = Depends(get_client)) -> Word:
+                            client: DeepSeekClient = Depends(get_client),
+                            learning_aware: bool = Depends(_word_learning_view)) -> Word:
     if not owner:
         raise HTTPException(status_code=400, detail="A device identifier or login is required")
     entry = repo.get_word(db, owner, word_id, created_at=payload.created_at)
@@ -145,7 +169,7 @@ async def define_saved_word(word_id: int, payload: WordTranslationPromptRequest,
         raise HTTPException(status_code=404, detail="Word not found")
     missing_meaning, missing_example = not entry.meaning, not entry.example
     if not missing_meaning and not missing_example:
-        return Word.model_validate(entry)
+        return _word_view(entry, learning_aware)
     text = entry.text
     db.rollback()
     try:
@@ -159,9 +183,10 @@ async def define_saved_word(word_id: int, payload: WordTranslationPromptRequest,
     if owner.startswith("u:"):
         authenticated_user(db, request.headers.get("authorization"), lock_progress=True)
     try:
-        return Word.model_validate(repo.save_definition(db, owner, word_id, payload.created_at, meaning, example))
+        entry = repo.save_definition(db, owner, word_id, payload.created_at, meaning, example)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
+    return _word_view(entry, learning_aware)
 
 
 @router.post("/words/{word_id}/translation", response_model=WordTranslationGrade)
@@ -213,19 +238,21 @@ def review_word(
     db: Session = Depends(get_db),
     client_id: str = Depends(get_client_id),
     timezone: str = Depends(get_timezone),
+    learning_aware: bool = Depends(_word_learning_view),
 ) -> Word:
     try:
-        return Word.model_validate(repo.review_word_by_id(
+        entry = repo.review_word_by_id(
             db, client_id, word_id, payload.remembered, timezone,
             payload.client_request_id, uncertain=payload.uncertain, created_at=payload.created_at,
             activity=payload.activity,
-        ))
+        )
     except repo.WordChanged as exc:
         raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
     except RequestConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
+    return _word_view(entry, learning_aware or payload.activity == "learn_confirm")
 
 
 @router.patch("/words/{word_id}", response_model=Word)
@@ -234,16 +261,18 @@ def update_word(
     payload: WordUpdate,
     db: Session = Depends(get_db),
     client_id: str = Depends(get_client_id),
+    learning_aware: bool = Depends(_word_learning_view),
 ) -> Word:
     entry = repo.get_word(db, client_id, word_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="Word not found")
     try:
-        return Word.model_validate(repo.update_word(db, entry, payload.model_dump(exclude_unset=True)))
+        entry = repo.update_word(db, entry, payload.model_dump(exclude_unset=True))
     except repo.WordChanged as exc:
         raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
+    return _word_view(entry, learning_aware)
 
 
 @router.delete("/words/{word_id}", status_code=204)

@@ -756,6 +756,98 @@ def test_spaced_wrong_and_uncertain_keep_box_zero_on_early_recall():
     assert datetime.fromisoformat(delayed["due_at"]) - datetime.fromisoformat(delayed["last_reviewed"]) == timedelta(hours=12)
 
 
+@pytest.mark.parametrize(("uncertain", "familiarity"), [(False, "forgot"), (True, "uncertain")])
+def test_manual_learning_keeps_unfamiliar_cards_out_of_due_until_familiar(uncertain, familiarity):
+    owner = uuid4().hex
+    headers = {"X-Client-Id": owner}
+    saved = client.post("/api/words", headers=headers, json={
+        "text": "on the same page", "meaning": "达成共识", "example": "We're on the same page.",
+    }).json()
+    path = f"/api/words/{saved['id']}/review"
+    failed = {"activity": "learn_confirm", "remembered": False, "uncertain": uncertain,
+              "created_at": saved["created_at"], "client_request_id": "first"}
+    response = client.post(path, headers=headers, json=failed)
+    assert response.status_code == 200
+    pending = response.json()
+    assert saved["learning_pending"] is False
+    assert (pending["familiarity"], pending["learning_pending"], pending["box"], pending["due_at"]) == (
+        familiarity, True, 0, None,
+    )
+    assert client.get("/api/words/due", headers=headers).json() == []
+    assert client.post(path, headers=headers, json=failed).json() == pending
+    assert client.post(path, headers={"X-Client-Id": uuid4().hex}, json=failed).status_code == 404
+
+    # An old client can still rate, but its rating cannot graduate a pending card.
+    legacy = client.post(path, headers=headers, json={"remembered": True}).json()
+    assert legacy == {**pending, "familiarity": None, "last_reviewed": None}
+    aware = client.get("/api/words", headers={**headers, "X-Word-Learning": "1"}).json()
+    assert aware == [{**pending, "familiarity": "familiar"}]
+    assert client.get("/api/words/due", headers=headers).json() == []
+
+    confirmation = {**failed, "remembered": True, "uncertain": False, "client_request_id": "second"}
+    confirmed = client.post(path, headers=headers, json=confirmation).json()
+    assert (confirmed["familiarity"], confirmed["learning_pending"], confirmed["box"]) == ("familiar", False, 1)
+    assert datetime.fromisoformat(confirmed["due_at"]) - datetime.fromisoformat(confirmed["last_reviewed"]) == timedelta(days=1)
+    assert client.post(path, headers=headers, json=confirmation).json() == confirmed
+    assert client.post(path, headers=headers, json=failed).json() == confirmed
+    stale = client.post(path, headers=headers, json={**failed, "client_request_id": "stale"})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "word_changed"
+    assert client.get("/api/words", headers=headers).json() == [confirmed]
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(
+            LearningEvent.client_id == owner, LearningEvent.event_type == "word_reviewed",
+        )).all()
+        assert len(events) == 3
+
+
+def test_pending_learning_word_view_preserves_legacy_queue_fields_and_stored_ratings():
+    headers = {"X-Client-Id": uuid4().hex}
+    aware = {**headers, "X-Word-Learning": "1"}
+    payload = {"text": "on short notice", "meaning": "临时", "example": "Thanks for coming on short notice."}
+    saved = client.post("/api/words", headers=headers, json={**payload, "topic": "会议"}).json()
+    path = f"/api/words/{saved['id']}"
+    identity = {"created_at": saved["created_at"]}
+    response = client.post(path + "/review", headers=headers, json={
+        **identity, "activity": "learn_confirm", "remembered": False, "uncertain": True,
+    })
+    assert response.status_code == 200
+    pending = response.json()
+    assert pending["familiarity"] == "uncertain" and pending["last_reviewed"] is not None
+    legacy = {**pending, "familiarity": None, "last_reviewed": None, "box": 0}
+
+    for view_headers, expected in ((headers, legacy), (aware, pending)):
+        listed = client.get("/api/words", headers=view_headers)
+        assert listed.json() == [expected]
+        assert listed.headers.get("Cache-Control") == "private, no-store"
+        assert "x-word-learning" in listed.headers.get("Vary", "").lower()
+        assert client.get("/api/words/due", headers=view_headers).json() == []
+        assert client.post("/api/words", headers=view_headers, json=payload).json() == expected
+        assert client.patch(path, headers=view_headers, json={**identity, "meaning": payload["meaning"]}).json() == expected
+        assert client.post(path + "/definition", headers=view_headers, json=identity).json() == expected
+
+    renamed = client.patch("/api/words/topics", headers=headers, json={"source": "会议", "target": "培训"})
+    assert renamed.json() == [{**legacy, "topic": "培训"}]
+    moved = client.request("DELETE", "/api/words/topics", headers=aware, json={"source": "培训", "target": "未分类"})
+    assert moved.json() == [{**pending, "topic": "未分类"}]
+    assert client.get("/api/words", headers={**aware, "X-Client-Id": uuid4().hex}).json() == []
+    assert client.get("/api/words", headers=aware).json() == [{**pending, "topic": "未分类"}]
+
+
+def test_manual_learning_does_not_reuse_a_legacy_receipt_or_reopen_its_schedule():
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "get the ball rolling", "meaning": "开始行动", "example": "Let's get the ball rolling.",
+    }).json()
+    path = f"/api/words/{saved['id']}/review"
+    legacy = {"remembered": False, "client_request_id": "legacy"}
+    scheduled = client.post(path, headers=owner, json=legacy).json()
+    manual = {**legacy, "activity": "learn_confirm", "created_at": saved["created_at"]}
+    assert client.post(path, headers=owner, json=manual).status_code == 409
+    assert client.post(path, headers=owner, json={**manual, "client_request_id": "new"}).status_code == 409
+    assert scheduled["learning_pending"] is False
+    assert client.get("/api/words/due", headers=owner).json() == [scheduled]
+
+
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_spaced_miss_returns_mastered_expression_to_its_owners_due_list(uncertain):
     owner = {"X-Client-Id": uuid4().hex}

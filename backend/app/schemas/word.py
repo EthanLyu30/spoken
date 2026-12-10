@@ -102,7 +102,7 @@ class WordTranslationGrade(BaseModel):
     feedback: str = Field(min_length=1, max_length=160)
 
 
-WordReviewActivity = Literal["learn", "due", "early"]
+WordReviewActivity = Literal["learn", "learn_confirm", "due", "early"]
 
 
 class WordReview(BaseModel):
@@ -129,6 +129,13 @@ class Word(BaseModel):
     kind: str
     mastered: bool
     created_at: datetime
+    learning_pending: bool = False
     box: int = 0
     due_at: datetime | None = None
     last_reviewed: datetime | None = None
+
+    @model_validator(mode="after")
+    def hide_pending_schedule(self):
+        if self.learning_pending:
+            self.due_at = None
+        return self

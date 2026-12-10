@@ -8,12 +8,16 @@ from sqlalchemy.orm import Session
 from app.models.word import WordEntry
 from app.models.word_retest import WordRetest, WordRetestItem
 from app.schemas.word import Word, WordSource
-from app.schemas.word_retest import Rating, RetestItem, RetestRound, RetestState, StartRetest
+from app.schemas.word_retest import Rating, RetestItem, RetestLearningSnapshot, RetestRound, RetestState, StartRetest
 from app.services import progress, scene_bookmarks, words
 
 
 _ACTUAL_RATINGS = ("familiar", "uncertain", "forgot")
 _REINFORCEMENT_GAP = 2
+
+
+class RetestWordChanged(ValueError):
+    """The word's review state changed after it was shown in the assessment."""
 
 
 def _current(db: Session, owner: str) -> WordRetest | None:
@@ -36,12 +40,13 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
     )
     members = (select(WordRetestItem.position, WordRetestItem.kind, WordRetestItem.rating,
                       WordRetestItem.reinforcement_order, WordRetestItem.reinforced,
-                      WordEntry.id.label("live_word_id"), later_ratings.label("later_ratings"))
+                      WordEntry.id.label("live_word_id"), WordEntry.learning_pending,
+                      later_ratings.label("later_ratings"))
         .select_from(WordRetestItem)
         .join(active, WordRetestItem.retest_id == active.c.id)
         .outerjoin(WordEntry, _matching_word(owner)).cte("retest_members"))
     m = members.c
-    reinforcement_pending = and_(m.reinforcement_order.is_not(None), m.reinforced.is_(False))
+    reinforcement_pending = and_(m.reinforcement_order.is_not(None), m.reinforced.is_(False), m.learning_pending.is_(False))
     reinforcement_eligible = and_(reinforcement_pending, m.later_ratings >= _REINFORCEMENT_GAP)
     live = m.live_word_id.is_not(None)
     unrated = m.rating.is_(None)
@@ -53,6 +58,7 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
         func.count().filter(m.rating == "uncertain").label("uncertain"),
         func.count().filter(m.rating == "forgot").label("forgot"),
         func.count().filter(or_(m.rating == "unavailable", and_(unrated, m.live_word_id.is_(None)))).label("skipped"),
+        func.count().filter(live, m.rating.in_(_ACTUAL_RATINGS), m.learning_pending.is_(True)).label("learning_pending_count"),
         func.count().filter(assessment_pending).label("assessment_remaining"),
         func.count().filter(reinforcement_eligible, live).label("reinforcement_remaining"),
         func.count().filter(reinforcement_pending, live, m.later_ratings < _REINFORCEMENT_GAP).label("reinforcement_deferred"),
@@ -67,7 +73,7 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
         .execution_options(populate_existing=True)).one_or_none()
     if row is None:
         return None
-    (retest_id, word_count, sentence_count, familiar, uncertain, forgot, skipped, assessment_remaining,
+    (retest_id, word_count, sentence_count, familiar, uncertain, forgot, skipped, learning_pending_count, assessment_remaining,
      remaining, deferred,
      position, reinforcement, word) = row
     if assessment_remaining:
@@ -79,7 +85,7 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
                           phase="reinforcement" if reinforcement else "assessment")
     return RetestRound(id=retest_id, words=word_count, sentences=sentence_count, familiar=familiar,
         uncertain=uncertain, forgot=forgot, skipped=skipped, reinforcement_remaining=remaining,
-        reinforcement_deferred=deferred, next_item=item)
+        reinforcement_deferred=deferred, learning_pending_count=learning_pending_count, next_item=item)
 
 
 def _unadded(db: Session, owner: str, entries: list[WordEntry]):
@@ -165,7 +171,8 @@ def _reinforce(db: Session, owner: str, item: WordRetestItem, *, live: bool) -> 
 
 
 def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating, timezone: str,
-         *, followup: bool = False, spaced: bool = False) -> RetestRound:
+         *, followup: bool = False, spaced: bool = False,
+         learning_snapshot: RetestLearningSnapshot | None = None) -> RetestRound:
     progress.lock_owner(db, owner)
     retest = _current(db, owner)
     item = db.get(WordRetestItem, (retest_id, position)) if retest and retest.id == retest_id else None
@@ -178,17 +185,28 @@ def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating,
         if item.rating != rating:
             raise ValueError("这条表达已在另一处定级，请刷新后继续。")
     elif entry is not None:
+        if learning_snapshot is not None:
+            can_confirm = words.can_confirm_learning(entry)
+            last_reviewed = entry.last_reviewed.isoformat() if entry.last_reviewed is not None else None
+            if learning_snapshot.learning != can_confirm or learning_snapshot.last_reviewed != last_reviewed:
+                db.rollback()
+                raise RetestWordChanged("这条收藏的学习进度已更新，请按最新题目重新作答。")
+        learning_confirmation = learning_snapshot is not None and learning_snapshot.learning
         item.rating = rating
-        queue_followup = rating == "forgot" and followup
+        queue_followup = rating == "forgot" and followup and not (learning_confirmation or entry.learning_pending)
         if queue_followup:
             # Assign the random sort key once so the tail can resume in the same order.
             item.reinforcement_order = uuid4().hex
         if rating != "unavailable":
-            if rating != "familiar":
-                entry.mastered = False
+            activity: words.ReviewActivity | None
+            if learning_confirmation:
+                activity = "learn_confirm"
+            else:
+                if rating != "familiar" and not entry.learning_pending:
+                    entry.mastered = False
+                activity = "retest" if spaced or queue_followup else None
             words.apply_locked_review(db, entry, rating == "familiar", timezone,
-                                      uncertain=rating == "uncertain", commit=False,
-                                      activity="retest" if spaced or queue_followup else None)
+                                      uncertain=rating == "uncertain", commit=False, activity=activity)
     db.flush()
     result = _describe(db, owner)
     assert result is not None

@@ -277,24 +277,133 @@ def test_retest_defers_forgotten_items_without_two_later_ratings():
         assert len(events) == 3
 
 
-def test_spaced_retest_familiar_keeps_existing_box_even_when_due():
+@pytest.mark.parametrize("use_snapshot", [False, True])
+def test_spaced_retest_familiar_keeps_existing_box_even_when_due(use_snapshot):
     owner = uuid4().hex
     client = TestClient(app, headers={"X-Client-Id": owner})
     saved = client.post("/api/words", json={"text": "quotation", "meaning": "释义", "example": "quotation"}).json()
     with SessionLocal() as db:
         word = db.get(WordEntry, saved["id"])
         word.box = 2
+        word.last_reviewed = datetime(2019, 12, 30, 0, 0, 0, 4)
         word.due_at = datetime(2020, 1, 1)
         db.commit()
 
     route = "/api/words/retest"
     started = client.post(route, json={}).json()
-    position = started["next_item"]["position"]
-    graded = client.patch(f"{route}/{started['id']}/items/{position}", json={"rating": "familiar", "spaced": True})
+    item = started["next_item"]
+    payload = {"rating": "familiar", "spaced": True}
+    if use_snapshot:
+        payload["learning_snapshot"] = {"learning": False, "last_reviewed": item["word"]["last_reviewed"]}
+    graded = client.patch(f"{route}/{started['id']}/items/{item['position']}", json=payload)
     assert graded.is_success
     current, = client.get("/api/words").json()
     assert (current["box"], current["familiarity"]) == (2, "familiar")
     assert datetime.fromisoformat(current["due_at"]) - datetime.fromisoformat(current["last_reviewed"]) == timedelta(days=2)
+
+
+def test_retest_rating_keeps_manual_learning_pending():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner, "X-Word-Learning": "1"})
+    saved = client.post("/api/words", json={"text": "quotation", "meaning": "释义", "example": "quotation"}).json()
+    word_path = f"/api/words/{saved['id']}"
+    pending = client.post(f"{word_path}/review", json={
+        "activity": "learn_confirm", "remembered": False, "uncertain": True, "created_at": saved["created_at"],
+    })
+    assert pending.status_code == 200
+    before = client.patch(word_path, json={"mastered": True}).json()
+
+    route = "/api/words/retest"
+    started = client.post(route, json={}).json()
+    position = started["next_item"]["position"]
+    rated = client.patch(f"{route}/{started['id']}/items/{position}", json={"rating": "forgot", "spaced": True})
+    assert rated.status_code == 200 and rated.json()["confirmed_rating"] == "forgot"
+    assert client.get("/api/words").json() == [{**before, "familiarity": "forgot"}]
+    assert client.get("/api/words/due").json() == []
+
+
+@pytest.mark.parametrize("miss", ["forgot", "uncertain"])
+def test_retest_first_learning_rating_waits_for_familiar_before_scheduling(miss):
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner, "X-Word-Learning": "1"})
+    saved = client.post("/api/words", json={"text": "quotation", "meaning": "释义", "example": "quotation"}).json()
+    route = "/api/words/retest"
+    started = client.post(route, json={"spaced": True}).json()
+    position = started["next_item"]["position"]
+    target = f"{route}/{started['id']}/items/{position}"
+    payload = {
+        "rating": miss, "spaced": True, "followup": miss == "forgot",
+        "learning_snapshot": {"learning": True, "last_reviewed": None},
+    }
+
+    failed = client.patch(target, json=payload)
+    assert failed.is_success and failed.json()["confirmed_rating"] == miss
+    assert failed.json()["learning_pending_count"] == 1
+    assert failed.json()["reinforcement_remaining"] == failed.json()["reinforcement_deferred"] == 0
+    assert failed.json()["next_item"] is None
+    pending, = client.get("/api/words").json()
+    assert (pending["id"], pending["familiarity"], pending["learning_pending"], pending["box"], pending["due_at"]) == (
+        saved["id"], miss, True, 0, None,
+    )
+    assert client.get("/api/words/due").json() == []
+    assert client.patch(target, json=payload).json() == failed.json()
+    assert client.get("/api/words").json() == [pending]
+
+    restarted = client.post(route, json={"spaced": True, "replace_id": started["id"]}).json()
+    assert restarted["learning_pending_count"] == 0
+    position = restarted["next_item"]["position"]
+    target = f"{route}/{restarted['id']}/items/{position}"
+    payload = {**payload, "rating": "familiar",
+               "learning_snapshot": {"learning": True, "last_reviewed": pending["last_reviewed"]}}
+    success = client.patch(target, json=payload)
+    assert success.is_success and success.json()["confirmed_rating"] == "familiar"
+    assert success.json()["learning_pending_count"] == 0
+    scheduled, = client.get("/api/words").json()
+    assert (scheduled["familiarity"], scheduled["learning_pending"], scheduled["box"]) == ("familiar", False, 1)
+    assert datetime.fromisoformat(scheduled["due_at"]) - datetime.fromisoformat(scheduled["last_reviewed"]) == timedelta(days=1)
+    assert client.patch(target, json=payload).json() == success.json()
+    assert client.get("/api/words").json() == [scheduled]
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_reviewed")).all()
+        assert len(events) == 2
+
+
+@pytest.mark.parametrize("interleaved", ["familiar", "uncertain", "mastered"])
+def test_retest_learning_snapshot_rejects_stale_grade_without_advancing(interleaved):
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner, "X-Word-Learning": "1"})
+    saved = client.post("/api/words", json={"text": "quotation", "meaning": "释义", "example": "quotation"}).json()
+    word_path = f"/api/words/{saved['id']}"
+    route = "/api/words/retest"
+    started = client.post(route, json={"spaced": True}).json()
+    item = started["next_item"]
+    target = f"{route}/{started['id']}/items/{item['position']}"
+
+    if interleaved == "mastered":
+        other_change = client.patch(word_path, json={"mastered": True})
+    else:
+        other_change = client.post(f"{word_path}/review", json={
+            "activity": "learn_confirm", "remembered": interleaved == "familiar",
+            "uncertain": interleaved == "uncertain", "created_at": saved["created_at"],
+        })
+    assert other_change.is_success
+    current = other_change.json()
+
+    stale = client.patch(target, json={
+        "rating": "forgot", "spaced": True, "followup": True,
+        "learning_snapshot": {"learning": True, "last_reviewed": item["word"]["last_reviewed"]},
+    })
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "retest_word_changed"
+    after = client.get(route, params={"spaced": "true"}).json()["round"]
+    assert after["next_item"] == {**item, "word": current}
+    assert after["forgot"] == after["reinforcement_remaining"] == after["reinforcement_deferred"] == 0
+    assert client.get("/api/words").json() == [current]
+    with SessionLocal() as db:
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_reviewed")).all()
+        assert len(events) == (0 if interleaved == "mastered" else 1)
 
 
 def test_unavailable_retest_prompt_skips_without_reviewing_word():
