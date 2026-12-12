@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.chat import get_client
@@ -61,6 +62,59 @@ def test_turn_correction_returns_structured_fix_and_context():
         assert stub.calls[0][1]["response_format"] == {"type": "json_object"}
     finally:
         app.dependency_overrides.clear()
+
+
+def test_correction_retries_without_partner_when_it_swaps_the_learners_item(monkeypatch):
+    original = "I'm flying to the united state. Here is my boarding pass."
+    expected = "I'm flying to the United States. Here is my boarding pass."
+    safe = {"natural": False, "suggestion": expected, "issues": [], "explanation": "国名需要用复数。"}
+
+    class CopiesRequest(_Stub):
+        async def chat(self, messages, **kwargs):
+            await super().chat(messages, **kwargs)
+            if len(self.calls) == 1:
+                return json.dumps({**safe, "suggestion": expected.replace("boarding pass", "passport")})
+            return json.dumps(safe)
+
+    stub = CopiesRequest("")
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: stub)
+    result = client.post("/api/turn-correction", json=_body(
+        scenario_id="airport", text=original, previous_partner_message="May I see your passport, please?"))
+    assert result.status_code == 200
+    assert result.json()["suggestion"] == expected
+    assert len(stub.calls) == 2
+    retry = stub.calls[1][0][1]["content"]
+    assert original in retry and "passport" not in retry
+
+
+@pytest.mark.parametrize(("offered", "requested", "suggestion", "issue_only"), [
+    ("membership card", "receipt", "Here is my receipt.", False),
+    ("boarding pass", "passport", "Here is my passport for you.", False),
+    ("pass", "passport", "Here is my passport.", False),
+    ("boarding pass", "passport", "Here is my boarding pass.", True),
+])
+def test_correction_never_offers_a_repeated_partner_object_swap(monkeypatch, offered, requested, suggestion, issue_only):
+    issues = [{"kind": "expression", "original": offered, "replacement": requested,
+               "note": "换成对方要求的物品。"}] if issue_only else []
+    stub = _Stub(json.dumps({"natural": not issue_only, "suggestion": suggestion,
+                             "issues": issues, "explanation": "表达自然。"}))
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: stub)
+    result = client.post("/api/turn-correction", json=_body(
+        text=f"Here is my {offered}.", previous_partner_message=f"Do you have your {requested}?"))
+    assert result.status_code == 503
+    assert len(stub.calls) == 2
+    assert requested not in result.text
+
+
+def test_correction_allows_fixing_spelling_of_the_requested_item(monkeypatch):
+    stub = _Stub(json.dumps({"natural": False, "suggestion": "Here is my passport.",
+                             "issues": [], "explanation": "注意拼写。"}))
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: stub)
+    result = client.post("/api/turn-correction", json=_body(
+        scenario_id="airport", text="Here is my pasport.", previous_partner_message="Your passport, please."))
+    assert result.status_code == 200
+    assert result.json()["suggestion"] == "Here is my passport."
+    assert len(stub.calls) == 1
 
 
 def test_turn_correction_natural_sentence_has_no_issues():

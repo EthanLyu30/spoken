@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from difflib import get_close_matches
 
 from pydantic import ValidationError
 
@@ -35,6 +37,13 @@ Example JSON:
 {"natural":false,"suggestion":"I went there yesterday.","issues":[{"kind":"grammar","category":"tense",
 "original":"go","replacement":"went","note":"描述昨天的事情，用过去式。"}],
 "explanation":"意思很清楚，注意过去式。"}"""
+
+_LANGUAGE_ONLY = """
+Correct English, not compliance with the scenario. Preserve every clause and the learner's explicit
+objects, people, quantities, and negation, even if they conflict with the partner's request. Never
+replace what the learner offered with what the partner asked for. A situational mismatch is not
+a language issue. Leave the relevant words intact in the suggestion and issue replacements.
+"""
 
 _EXERCISE_SYSTEM = SPEAKING_SCOPE_POLICY + _SYSTEM + """
 
@@ -85,9 +94,38 @@ def build_turn_correction_messages(
         "Return the correction JSON now."
     )
     return [
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": _SYSTEM if replay else _SYSTEM + _LANGUAGE_ONLY},
         {"role": "user", "content": user},
     ]
+
+
+def _partner_item_swap(request: TurnCorrectionRequest, response: TurnCorrectionResponse) -> bool:
+    """Detect a copied 'your X' replacing a distinct 'my Y' in ordinary feedback."""
+    if request.practice_exercise or request.replay_original or not request.previous_partner_message:
+        return False
+    partner = " ".join(request.previous_partner_message.casefold().split())
+    original = " ".join(request.text.casefold().split())
+    item = r"\b(?:my|our) ([\w'-]+(?: [\w'-]+){0,3}?)(?=$|[.,!?;]| (?:for|please|and)\b)"
+    offered = re.findall(item, original)
+    if not offered:
+        return False
+
+    def changed(text: str) -> bool:
+        proposed = " ".join(text.casefold().split())
+        missing = [name for name in offered if not re.search(rf"\b{re.escape(name)}\b", proposed)]
+        # Near-identical names may just be spelling corrections.
+        return bool(missing) and any(
+            not re.search(rf"\b{re.escape(name)}\b", original)
+            and re.search(rf"\byour {re.escape(name)}\b", partner)
+            and not get_close_matches(name, missing, cutoff=0.8)
+            for name in re.findall(item, proposed)
+        )
+
+    # A learner can bookmark an individual edit independently of the full suggestion.
+    return changed(response.suggestion) or any(
+        changed(request.text.replace(issue.original, issue.replacement, 1))
+        for issue in response.issues if issue.original in request.text
+    )
 
 
 async def generate_turn_correction(
@@ -124,6 +162,14 @@ async def generate_turn_correction(
             continue
         if response.natural and response.issues:
             response = response.model_copy(update={"issues": []})
+        if _partner_item_swap(request, response):
+            if attempt == 2:
+                trace_classify("TurnCorrectionMeaningChanged", "PartnerItemSwap")
+                raise DeepSeekError("这次建议可能改变了原意，请稍后重试。")
+            # Use the existing retry budget. No partner or role details can
+            # bias the second pass toward fulfilling a request.
+            messages = build_turn_correction_messages(None, request.model_copy(update={"previous_partner_message": ""}))
+            continue
         exercise = request.practice_exercise
         if exercise and exercise.target and not uses_target(request.text, exercise.target):
             response = response.model_copy(update={
