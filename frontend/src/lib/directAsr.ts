@@ -4,7 +4,7 @@ import { getClientId } from "./clientId";
 import { withTimeout } from "./requestTimeout";
 import { bindInteraction, getInteraction, measureAsrStream, traceHeaders } from "./telemetry";
 import { AsrQuotaError, asrProviderError, isAsrQuotaCooling } from "./asrQuota";
-import { DirectAsrCooldownError } from "./asrDiagnostics";
+import { AsrEarlyFinalError, DirectAsrCooldownError } from "./asrDiagnostics";
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "";
 const FRAME = 1280;
@@ -62,17 +62,18 @@ export async function openDirectAsrStream(
         const done = pendingFinal; pendingFinal = null;
         if (error) done?.reject(error); else done?.resolve(text);
       };
-      const close = (error?: unknown) => {
+      const close = (error?: unknown, boundary?: "early_final") => {
         if (retired) return;
         retired = true;
         clearTimeout(readyTimer);
         const cancelled = signal?.aborted || generation !== getAuthGeneration();
-        const reason = error ?? (cancelled ? signal?.reason ?? cancelledError() : new Error("ASR connection closed"));
+        const reason = error ?? (cancelled ? signal?.reason ?? cancelledError() :
+          boundary === "early_final" ? new AsrEarlyFinalError() : new Error("ASR connection closed"));
         terminalError = reason;
         if (pendingFinal) settle("", reason);
         signal?.removeEventListener("abort", onAbort);
         try { ws.close(); } catch { /* already disconnected */ }
-        if (ready) cb.onClose?.(error ?? (cancelled ? reason : undefined));
+        if (ready) cb.onClose?.(error ?? (cancelled ? reason : undefined), boundary);
         else reject(reason);
       };
       const onAbort = () => close(signal?.reason ?? cancelledError());
@@ -145,8 +146,10 @@ export async function openDirectAsrStream(
             cb.onPartial([...segments].sort((a,b) => a[0]-b[0]).map(item => item[1]).join("").trim());
           }
           if (data.status === 2) {
+            // A provider may finish on its own before the caller sends the end marker.
+            const early = !pendingFinal;
             settle([...segments].sort((a,b) => a[0]-b[0]).map(item => item[1]).join("").trim());
-            close();
+            close(undefined, early ? "early_final" : undefined);
           }
         } catch { fail("ASR response invalid"); }
       };
@@ -170,7 +173,12 @@ export async function openDirectAsrStream(
 export async function transcribeDirect(pcm: ArrayBuffer, signal?: AbortSignal): Promise<string> {
   const generation = getAuthGeneration();
   let disconnected: unknown = null;
-  const stream = measureAsrStream(await openDirectAsrStream({ onPartial: () => undefined, onClose: (error) => { disconnected = error ?? true; } }, "en_us", signal), "direct", signal);
+  const stream = measureAsrStream(await openDirectAsrStream({
+    onPartial: () => undefined,
+    onClose: (error, boundary) => {
+      disconnected = error ?? (boundary === "early_final" ? new AsrEarlyFinalError() : true);
+    },
+  }, "en_us", signal), "direct", signal);
   bindInteraction(stream, getInteraction(signal));
   try {
     assertAuthGeneration(generation, signal);

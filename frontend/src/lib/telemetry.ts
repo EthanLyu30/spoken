@@ -1,5 +1,5 @@
 import type { AsrStream } from "./asrStream";
-import { ASR_FALLBACK_REASONS, ASR_OPERATIONS, ASR_REASONS, ASR_STAGES, asrFailure, type AsrFallbackReason, type AsrReason } from "./asrDiagnostics";
+import { ASR_FALLBACK_REASONS, ASR_OPERATIONS, ASR_REASONS, ASR_STAGES, asrFailure, safeAsrInput, type AsrFallbackReason, type AsrInput, type AsrReason } from "./asrDiagnostics";
 import { createAsrTimingOutbox, retryAfterMs } from "./asrTelemetryOutbox";
 
 export const NATIVE_ERRORS = ["canceled", "interrupted", "audio-busy", "audio-hardware", "network", "synthesis-unavailable", "synthesis-failed", "language-unavailable", "voice-unavailable", "text-too-long", "invalid-argument", "not-allowed", "unknown"] as const;
@@ -27,6 +27,7 @@ interface AsrAttemptDiagnostic {
   result_class?: "empty" | "nonempty";
   provider_code?: number;
   asr_reason?: AsrReason;
+  asr_input?: AsrInput;
 }
 interface PronunciationDiagnostic {
   entry?: "turn_correction" | "follow_read";
@@ -84,10 +85,23 @@ async function sendTiming(fetcher: typeof fetch, payload: object): Promise<Respo
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
-    return await fetcher(`${BASE}/api/telemetry/client`, {
+    const post = (body: object) => fetcher(`${BASE}/api/telemetry/client`, {
       method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" },
-      credentials: "omit", body: JSON.stringify(payload), signal: controller.signal, keepalive: true,
+      credentials: "omit", body: JSON.stringify(body), signal: controller.signal, keepalive: true,
     });
+    const result = await post(payload);
+    // Avoid blocking the durable queue on an older collector during a rollout.
+    if (result.status === 422 && (("asr_input" in payload && payload.asr_input)
+      || ("fallback_reason" in payload && payload.fallback_reason === "early_final")
+      || ("asr_reason" in payload && payload.asr_reason === "early_final"))) {
+      const legacy: Record<string, unknown> = { ...payload };
+      delete legacy.asr_input;
+      if (legacy.fallback_reason === "early_final") legacy.fallback_reason = "unknown";
+      if (legacy.asr_reason === "early_final") legacy.asr_reason = "unknown";
+      if (legacy.operation === "voice.complete") delete legacy.asr_reason;
+      return await post(legacy);
+    }
+    return result;
   } catch { return undefined; }
   finally { clearTimeout(timer); }
 }
@@ -163,6 +177,14 @@ export function reportTiming(operation: Operation, durationMs: number, options: 
   const maxDuration = operation === "speech.native_end" ? 3_600_000 : 300_000;
   if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > maxDuration) return;
   const diagnostics: Record<string, unknown> = {};
+  if ((operation === "asr.transcribe" || operation === "voice.complete") &&
+      options.outcome === "error" && options.asr_reason === "empty") {
+    const input = safeAsrInput(options.asr_input);
+    if (input) {
+      diagnostics.asr_input = input;
+      diagnostics.asr_reason = "empty";
+    }
+  }
   if (operation === "page.cls") {
     const shift = options.layoutShift;
     if (shift === undefined || !Number.isFinite(shift) || shift < 0 || shift > 1000) return;

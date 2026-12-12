@@ -7,7 +7,7 @@ import { isAsrQuotaError } from "./asrQuota";
 import { withTimeout } from "./requestTimeout";
 import { assertAuthGeneration, getAuthGeneration } from "./authToken";
 import { asrFailure, asrFallbackReason, type AsrFallbackReason } from "./asrDiagnostics";
-import { hasSustainedAudio } from "./incrementalPcm";
+import { hasSustainedAudio, summarizeAsrInput } from "./incrementalPcm";
 
 interface TranscriptionBackends {
   isMoonshineReady: () => boolean;
@@ -220,7 +220,7 @@ export async function transcribeSpeech(
       engine: measurement.engine,
       interactionId,
       transport: live?.transport ?? measurement.transport,
-      ...(text ? { outcome: "ok" } : { outcome: "error", asr_reason: "empty" }),
+      ...(text ? { outcome: "ok" } : { outcome: "error", asr_reason: "empty", asr_input: summarizeAsrInput(pcm) }),
     });
     return text;
   } catch (error) {

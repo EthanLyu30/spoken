@@ -59,6 +59,31 @@ it("distinguishes an empty direct result from cancellation or a provider failure
   expect(backends.cloud).not.toHaveBeenCalled();
 });
 
+it("reports only whole-clip levels for an empty recovery and no signal data for a successful answer", async () => {
+  // 4.16 s, like the recorded failure. A synthetic tone crosses the gate without containing words.
+  const clip = Int16Array.from({ length: 66560 }, (_, i) => i < 41600 ? (i % 2 ? 1024 : -1024) : 0).buffer;
+  backends.cloud.mockImplementationOnce(async (_pcm, _signal, onTransport) => { onTransport("buffered"); return " "; });
+  await expect(transcribeSpeech(clip, undefined, "cloud", undefined, "empty")).resolves.toBe("");
+  expect(samples[0]).toMatchObject({operation:"asr.transcribe", asr_reason:"empty", transport:"buffered"});
+  expect(samples[0].asr_input).toEqual({
+    clip_ms:4160, active_ms:2600, longest_active_ms:2600, leading_quiet_ms:0, trailing_quiet_ms:1560,
+    peak_dbfs:-30, rms_dbfs:-32, clipped_permille:0,
+  });
+  await transcribeSpeech(clip, undefined, "cloud");
+  expect(samples[1]).not.toHaveProperty("asr_input");
+});
+
+it("distinguishes silent, offset and saturated input without calling them speech", async () => {
+  backends.cloud.mockResolvedValue("");
+  for (const buffer of [new Int16Array(16000), new Int16Array(16000).fill(16384),
+    Int16Array.from({ length: 16000 }, (_, i) => i % 2 ? 32767 : -32768)]) {
+    await transcribeSpeech(buffer.buffer, undefined, "cloud");
+  }
+  expect(samples[0].asr_input).toMatchObject({active_ms:0, longest_active_ms:0, peak_dbfs:-100, rms_dbfs:-100});
+  expect(samples[1].asr_input).toMatchObject({active_ms:0, peak_dbfs:-6, rms_dbfs:-100});
+  expect(samples[2].asr_input).toMatchObject({active_ms:1000, peak_dbfs:0, clipped_permille:1000});
+});
+
 it("reports the recorded provider code without its message", async () => {
   backends.cloud.mockRejectedValue(Object.assign(new Error("private provider message"), { providerCode: 11201 }));
   await expect(transcribeSpeech(pcm, undefined, "cloud")).rejects.toThrow();

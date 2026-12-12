@@ -12,9 +12,9 @@ import { createCaptureProcessor, type CaptureProcessor } from "./audioCapture";
 import { bindInteraction, newInteractionId, reportTiming } from "./telemetry";
 import { assertAuthGeneration, getAuthGeneration, subscribeAuthGeneration } from "./authToken";
 import { asrTurnBudgetMs } from "./transcribe";
-import { hasSustainedAudio } from "./incrementalPcm";
+import { hasSustainedAudio, summarizeAsrInput } from "./incrementalPcm";
 import { ASR_QUOTA_MESSAGE, isAsrQuotaError } from "./asrQuota";
-import { asrFailure, asrFallbackReason, AsrUserCancellation, type AsrFallbackReason } from "./asrDiagnostics";
+import { asrFailure, asrFallbackReason, AsrUserCancellation, type AsrFallbackReason, type AsrInput } from "./asrDiagnostics";
 
 export type CallPhase = "listening" | "thinking" | "speaking";
 
@@ -79,6 +79,14 @@ const BARGE_IN_MS = 240;
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function microphoneState(track?: MediaStreamTrack): AsrInput["mic_state"] {
+  if (!track) return "unknown";
+  if (track.readyState === "ended") return "ended";
+  if (track.enabled === false) return "disabled";
+  if (track.muted) return "muted";
+  return track.readyState === "live" ? "live" : "unknown";
+}
+
 export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): Promise<VoiceCall> {
   const identityGeneration = getAuthGeneration();
   const lifetime = new AbortController();
@@ -103,6 +111,8 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
   let asr: AsrStream | null = null;
   let asrOpening: AbortController | null = null;
   let liveError: unknown;
+  let partialSeen = false;
+  let earlyFinal = false;
 
   function invalidateCloudStream(error?: unknown): void {
     const opening = asrOpening;
@@ -126,10 +136,12 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
         bindInteraction(signal, interactionId);
         opened = await openAsrStream({
           onPartial: (t) => {
+            if (asr === opened && !signal.aborted && !ended && t.trim()) partialSeen = true;
             if (!signal.aborted && !ended && !busy) cb.onPartial?.(t);
           },
-          onClose: (error) => {
+          onClose: (error, reason) => {
             if (asr === opened) {
+              if (!busy && started) earlyFinal = reason === "early_final";
               asr = null;
               liveError = error;
             }
@@ -179,15 +191,19 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
   const selectAsr = () => {
     turnCaptureStartedAt = performance.now();
     liveError = undefined;
+    partialSeen = false;
+    earlyFinal = false;
     utteranceUsesLocalAsr = cb.preferLocalAsr?.() ?? false;
     if (utteranceUsesLocalAsr) invalidateCloudStream();
     else if (asr) bindInteraction(asr, turnInteractionId);
     else ensureStream(turnInteractionId);
   };
 
-  const handle = async (pcm: ArrayBuffer, useLocalAsr: boolean, sentLiveAudio: boolean) => {
+  const handle = async (pcm: ArrayBuffer, useLocalAsr: boolean, sentLiveAudio: boolean, turnEnd: "limit" | "silence") => {
     if (ended || identityGeneration !== getAuthGeneration()) return;
     const startedAt = performance.now();
+    const micState = microphoneState(stream?.getAudioTracks()[0]);
+    let emptyInput: AsrInput | undefined;
     const interactionId = turnInteractionId ?? newInteractionId();
     let outcome: "ok" | "error" | "timeout" | "cancelled" = "ok";
     let recognizing = true;
@@ -208,7 +224,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
       let text = "";
       let streamAttempted = false;
       let streamFailed = false;
-      let liveFailure: AsrFallbackReason | undefined = sentLiveAudio ? "disconnect" : undefined;
+      let liveFailure: AsrFallbackReason | undefined = earlyFinal ? "early_final" : sentLiveAudio ? "disconnect" : undefined;
       if (!useLocalAsr && liveError) {
         if (isAsrQuotaError(liveError)) throw liveError;
         liveFailure = asrFallbackReason(asrFailure(liveError).asr_reason);
@@ -231,6 +247,11 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
         }
       }
       assertAuthGeneration(identityGeneration, signal);
+      // A relay can close or reconnect during recovery. Preserve the evidence
+      // from the live attempt that actually led to this retry.
+      const liveState = useLocalAsr ? "local" : earlyFinal ? "early_final" :
+        streamFailed || liveError ? "failed" : streamAttempted ? "empty_final" : "unavailable";
+      const hadPartial = partialSeen;
       if (!text && (!streamAttempted || streamFailed || hasSustainedAudio(pcm))) {
         // Recover at most once from the retained clip, including a live final
         // that lost audible input. Never submit partial captions as answers.
@@ -256,6 +277,10 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
         if (playback === "cancelled") outcome = "cancelled";
       } else if (signal.aborted || ended) outcome = "cancelled";
       else {
+        emptyInput = {
+          ...summarizeAsrInput(pcm), turn_end: turnEnd, mic_state: micState, partial_seen: hadPartial,
+          live_state: liveState,
+        };
         outcome = "error";
         cb.onError("这句没有识别出文字，请再说一次。");
       }
@@ -266,6 +291,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     } finally {
       clearTimeout(asrTimer);
       reportTiming("voice.complete", performance.now() - startedAt, { interactionId,
+        ...(emptyInput && !signal.aborted ? { asr_reason: "empty", asr_input: emptyInput } : {}),
         outcome: signal.aborted ? asrFailure(undefined, signal, ended).outcome : outcome });
       if (generation === turnGeneration) {
         busy = false;
@@ -358,15 +384,13 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
       }
     }
 
-    const done =
-      started &&
-      ((speechMs > MIN_SPEECH_MS && silenceMs > END_SILENCE_MS) || utterMs > MAX_UTTER_MS);
-    if (done) {
+    const paused = speechMs > MIN_SPEECH_MS && silenceMs > END_SILENCE_MS;
+    if (started && (paused || utterMs > MAX_UTTER_MS)) {
       const pcm = floatToPcm16(resampleTo16k(flatten(collected), rate));
       const useLocalAsr = utteranceUsesLocalAsr;
       const sentLiveAudio = cloudFramesSent > 0;
       reset();
-      void handle(pcm, useLocalAsr, sentLiveAudio);
+      void handle(pcm, useLocalAsr, sentLiveAudio, paused ? "silence" : "limit");
     }
   };
 

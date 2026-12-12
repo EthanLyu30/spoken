@@ -590,6 +590,48 @@ describe("voice call ASR engine boundaries", () => {
     } finally { call.end(); }
   });
 
+  it.each(["limit", "silence"])("links an empty live and buffered turn to its %s boundary without logging content", async end => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
+    vi.stubGlobal("fetch", fetcher);
+    const opened = {send:vi.fn(), close:vi.fn(), finishUtterance:vi.fn().mockResolvedValue("")};
+    mocks.openAsrStream.mockResolvedValue(opened);
+    const track = { readyState: "live", muted: true, enabled: true, stop: vi.fn(), label: "private microphone" };
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
+      getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [track], getTracks: () => [track] })),
+    } });
+    const transcribe = vi.fn().mockImplementation(async () => {
+      // A reusable relay may close after it delivered a valid empty final.
+      if (end === "silence") mocks.openAsrStream.mock.calls[0][0].onClose(new Error("relay closed"));
+      return "";
+    });
+    const call = await startVoiceCall({ onPhase:vi.fn(), transcribe, reply:vi.fn(), onError:vi.fn() });
+    try {
+      const frame = Float32Array.from({length:320}, (_, i) => i % 2 ? 0.125 : -0.125);
+      pushFrame(frame);
+      await Promise.resolve();
+      pushFrame(frame);
+      if (end === "limit") {
+        mocks.openAsrStream.mock.calls[0][0].onClose(undefined, "early_final");
+        for (let i=0; i<749; i++) pushFrame(frame);
+      } else {
+        mocks.openAsrStream.mock.calls[0][0].onPartial("private caption");
+        for (let i=0; i<10; i++) pushFrame(frame);
+        pushMs(920, 0);
+      }
+      const complete = () => fetcher.mock.calls.map(([, options]) => JSON.parse(options.body)).find(row => row.operation === "voice.complete");
+      await vi.waitFor(() => expect(complete()).toBeDefined());
+      expect(transcribe).toHaveBeenCalledOnce();
+      expect(transcribe.mock.calls[0][3]).toBe(end === "limit" ? "early_final" : "empty");
+      expect(complete()).toMatchObject({
+        outcome:"error", asr_reason:"empty", interaction_id: getInteraction(transcribe.mock.calls[0][2]),
+        asr_input:{turn_end:end, mic_state:"muted", partial_seen:end==="silence",
+          live_state:end === "limit" ? "early_final" : "empty_final",
+          clip_ms:end === "limit" ? 15020 : 1160, trailing_quiet_ms:end === "limit" ? 0 : 920},
+      });
+      expect(JSON.stringify(complete())).not.toContain("private");
+    } finally { call.end(); }
+  });
+
   it("recovers an empty live final with sustained audio and replies exactly once", async () => {
     const stream = { send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn().mockResolvedValue("") };
     mocks.openAsrStream.mockResolvedValue(stream);

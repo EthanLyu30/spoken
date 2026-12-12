@@ -750,6 +750,31 @@ it("switches diagnostics sources using keyboard tabs with a labelled panel", asy
   expect(server).toHaveAttribute("aria-selected", "true");
 });
 
+it.each([
+  { source:"browser", operation:"voice.complete", name:"voice.complete", outcome:"error",
+    attributes:{ asr_reason:"empty", clip_ms:15040, active_ms:1200, longest_active_ms:420,
+      turn_end:"limit", live_state:"early_final", mic_state:"muted", partial_seen:false },
+    notice:/录音 15.04 s.*超过音量阈值 1.20 s.*不代表.*人声/, label:"达到单轮时限" },
+  { source:"server", operation:"POST /api/asr", name:"asr.transcribe", outcome:"ok",
+    attributes:{ provider_final:"missing", result_class:"empty", provider_messages:1, word_candidates:0 },
+    notice:/未收到.*最终帧/, label:"供应商响应帧数" },
+  { source:"server", operation:"WS /api/asr/stream", name:"asr.relay", outcome:"error",
+    attributes:{ provider_final:"early", result_class:"empty", sent_bytes_at_end:1280, word_candidates:0 },
+    notice:/供应商提前返回了空结果/, label:"接收结束时已发音频（字节）" },
+])("explains empty recognition evidence on $source trace details", async item => {
+  const data = { ...trace, source:item.source, operation:item.operation, outcome:item.outcome,
+    spans:[{...trace.spans[0],name:item.name,outcome:item.outcome,attributes:item.attributes}] };
+  fetcher.mockImplementation(async (url:string) => Response.json(url.includes("/overview") ? overview
+    : url.includes(`/traces/${trace.trace_id}`) ? data : {items:[],total:0}));
+  show();
+  await screen.findByText(/暂无调用记录/);
+  fireEvent.change(screen.getByLabelText("Trace ID"), { target: { value: trace.trace_id } });
+  fireEvent.click(screen.getByRole("button", { name: "查找调用" }));
+  const detail=within(await screen.findByRole("complementary", {name:"调用详情"}));
+  expect(detail.getByText(item.notice)).toBeVisible();
+  expect(detail.getByText(item.label)).toBeVisible();
+});
+
 it("describes an empty direct ASR result without blaming user cancellation", async () => {
   const failure = { ...trace, source: "browser", operation: "asr.transcribe", outcome: "error", http_status: null,
     spans: [{ ...trace.spans[0], name: "asr.transcribe", outcome: "error",

@@ -54,6 +54,31 @@ it("saves the failure before sending and automatically retries when the browser 
   expect(pending()).toHaveLength(0);
 });
 
+it("restores only bounded empty-ASR measurements, downgrading once on a legacy collector", async () => {
+  const online = offline();
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(null,{status:422})).mockResolvedValueOnce(stored());
+  vi.stubGlobal("fetch", fetcher);
+  start();
+  const input = {clip_ms:1000,active_ms:200,longest_active_ms:160,leading_quiet_ms:100,trailing_quiet_ms:400,
+    rms_dbfs:-42,peak_dbfs:-20,clipped_permille:0};
+  const diagnostics = {outcome:"error",asr_reason:"empty",asr_input:{...input, caption:"private transcript"}} as const;
+  telemetry.reportTiming("asr.transcribe", 350, diagnostics);
+  const key = pending()[0];
+  const queued = JSON.parse(localStorage.getItem(key)!);
+  expect(queued.payload.asr_input).toEqual(input);
+  queued.payload.asr_input.microphone = "private device";
+  localStorage.setItem(key, JSON.stringify(queued));
+  online.mockReturnValue(true);
+  window.dispatchEvent(new Event("online"));
+  await vi.advanceTimersByTimeAsync(0);
+  const sent = fetcher.mock.calls.map(([, opts])=>JSON.parse(opts.body));
+  expect(sent).toHaveLength(2);
+  expect(sent[0].asr_input).toEqual(input);
+  expect(JSON.stringify(sent)).not.toContain("private");
+  expect(sent[1]).toEqual({...sent[0],asr_input:undefined});
+  expect(pending()).toHaveLength(0);
+});
+
 it("reopens a queued failure with the same id and original test batch after an interrupted upload", async () => {
   const firstFetch = vi.fn().mockReturnValue(new Promise(() => {}));
   vi.stubGlobal("fetch", firstFetch);

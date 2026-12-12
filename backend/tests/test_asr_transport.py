@@ -264,6 +264,97 @@ def test_provider_error_stage_is_not_always_finalize():
     assert final_attrs["failure_stage"] == "provider_finalize"
 
 
+@pytest.mark.parametrize("terminal", ["after_end", "early", "missing"])
+def test_empty_recognition_distinguishes_an_empty_final_from_socket_eof(monkeypatch, terminal):
+    class EmptySocket(Socket):
+        async def __anext__(self):
+            msg = await self.incoming.get()
+            if msg is None:
+                raise StopAsyncIteration
+            return json.dumps(msg)
+
+        async def send(self, raw):
+            status = json.loads(raw)["data"]["status"]
+            if status == 0:
+                await self.incoming.put({"code": 0, "data": {"status": 1, "result": {"ws": []}}})
+            if status == (0 if terminal == "early" else 2):
+                await self.incoming.put(None if terminal == "missing" else {
+                    "code": 0, "message": "private provider text",
+                    "data": {"status": 2, "result": {"ws": [{"cw": [{"w": " "}]}]}}})
+
+    monkeypatch.setattr(xf_asr.websockets, "connect", lambda *_args, **_kwargs: Dial(EmptySocket()))
+
+    async def run():
+        with TraceContext("POST /api/asr") as trace:
+            assert await xf_asr.XfAsrClient(SETTINGS).transcribe(bytes(2560)) == ""
+        raw = trace.record()["spans_json"]
+        assert "private provider text" not in raw
+        attrs = next(s["attributes"] for s in json.loads(raw) if s["name"] == "asr.transcribe")
+        assert attrs["result_class"] == "empty" and attrs["provider_final"] == terminal
+        assert attrs["provider_messages"] == (1 if terminal == "missing" else 2)
+        assert attrs["word_candidates"] == (0 if terminal == "missing" else 1)
+        assert attrs["sent_bytes_at_end"] == (1280 if terminal == "early" else 2560)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("terminal", ["after_end", "early", "missing"])
+def test_relay_observes_provider_end_at_receipt_even_before_browser_stop(monkeypatch, terminal):
+    class RelaySocket(Socket):
+        async def __anext__(self):
+            message = await self.incoming.get()
+            if message is None:
+                raise StopAsyncIteration
+            return message
+
+    socket = RelaySocket(text="", respond=terminal == "after_end")
+    monkeypatch.setattr(xf_asr.websockets, "connect", lambda *_args, **_kwargs: Dial(socket))
+
+    async def run():
+        with TraceContext("WS /api/asr/stream") as trace:
+            stream = xf_asr.XfAsrStream(SETTINGS, noop)
+            await stream.open()
+            await stream.send(bytes(1280))
+            if terminal != "after_end":
+                await socket.incoming.put(None if terminal == "missing" else json.dumps({"code": 0, "data": {"status": 2}}))
+                await asyncio.wait_for(stream._done.wait(), 1)
+            assert await stream.finish() == ""
+        attrs = next(s["attributes"] for s in json.loads(trace.record()["spans_json"]) if s["name"] == "asr.finalize")
+        assert attrs["provider_final"] == terminal and attrs["result_class"] == "empty"
+        assert attrs["sent_bytes_at_end"] == 1280
+        assert attrs["provider_messages"] == (0 if terminal == "missing" else 1)
+        assert attrs["word_candidates"] == (1 if terminal == "after_end" else 0)
+
+    asyncio.run(run())
+
+
+def test_early_relay_final_is_still_visible_if_the_next_send_fails(monkeypatch):
+    class ClosedAfterFinal(Socket):
+        async def send(self, raw):
+            if self.frames:
+                raise ConnectionError("closed")
+            await super().send(raw)
+            await self.incoming.put(json.dumps({"code": 0, "data": {"status": 2}}))
+
+    socket = ClosedAfterFinal()
+    monkeypatch.setattr(xf_asr.websockets, "connect", lambda *_args, **_kwargs: Dial(socket))
+
+    async def run():
+        with TraceContext("WS /api/asr/stream") as trace, span("asr.relay"):
+            stream = xf_asr.XfAsrStream(SETTINGS, noop)
+            await stream.open()
+            await stream.send(bytes(1280))
+            await asyncio.wait_for(stream._done.wait(), 1)
+            with pytest.raises(xf_asr.XfAsrError, match="closed"):
+                await stream.send(bytes(1280))
+            await stream.abort()
+        attrs = next(s["attributes"] for s in json.loads(trace.record()["spans_json"]) if s["name"] == "asr.relay")
+        assert attrs["provider_final"] == "early" and attrs["sent_bytes_at_end"] == 1280
+        assert attrs["provider_messages"] == 1 and attrs["result_class"] == "empty"
+
+    asyncio.run(run())
+
+
 def test_buffered_final_wait_has_its_own_short_deadline(monkeypatch):
     socket = Socket(respond=False)
     monkeypatch.setattr(xf_asr.websockets, "connect", lambda *_args, **_kwargs: Dial(socket))

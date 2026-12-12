@@ -83,6 +83,8 @@ async def client_timing(request: Request):
             diagnostics["layout_shift"] = event.layout_shift
         if event.asr_reason:
             diagnostics["asr_reason"] = event.asr_reason
+        if event.asr_input is not None:
+            diagnostics.update(event.asr_input.model_dump(exclude_none=True))
         header_test_run = request.headers.get("x-test-run-id", "")
         test_run_id = event.test_run_id or (header_test_run if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", header_test_run) else None)
         # Retrying an accepted browser event must neither duplicate it nor let

@@ -27,7 +27,7 @@ export interface AsrStream {
 
 export interface AsrStreamCallbacks {
   onPartial: (text: string) => void;
-  onClose?: (error?: unknown) => void;
+  onClose?: (error?: unknown, reason?: "early_final") => void;
 }
 
 const READY_TIMEOUT_MS = 5000;
@@ -68,7 +68,7 @@ export async function openAsrStream(
     try {
       const raw = await connect({
         onPartial: cb.onPartial,
-        onClose(error) {
+        onClose(error, reason) {
           if (error && activeAt !== undefined) {
             const failure = asrFailure(error, signal, generation !== getAuthGeneration());
             if (failure.outcome !== "cancelled") {
@@ -78,7 +78,7 @@ export async function openAsrStream(
             }
           }
           activeAt = undefined;
-          cb.onClose?.(error);
+          cb.onClose?.(error, reason);
         },
       }, language, signal, transport === "direct" ? options?.directFinalTimeoutMs : undefined);
       try { assertAuthGeneration(generation, signal); }

@@ -1,4 +1,4 @@
-import { ASR_FALLBACK_REASONS, ASR_OPERATIONS, ASR_REASONS, ASR_STAGES } from "./asrDiagnostics";
+import { ASR_FALLBACK_REASONS, ASR_OPERATIONS, ASR_REASONS, ASR_STAGES, safeAsrInput } from "./asrDiagnostics";
 
 const KEY_PREFIX = "spoken-asr-telemetry:v1:";
 const ID_PATTERN = /^[a-f0-9]{32}$/;
@@ -45,6 +45,9 @@ function failurePayload(value: unknown): Payload | undefined {
     provider_code: integer(raw.provider_code, 1, 99_999),
   };
 
+  if (operation === "asr.transcribe" && payload.asr_reason === "empty") {
+    payload.asr_input = safeAsrInput(raw.asr_input);
+  }
   if (operation === "asr.attempt") {
     const stage = choice(raw.stage, ASR_STAGES);
     const attempt = integer(raw.attempt, 1, 10);

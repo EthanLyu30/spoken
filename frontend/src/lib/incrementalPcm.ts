@@ -20,24 +20,57 @@ export function floatToPcm16(input: Float32Array): ArrayBuffer {
   }
   return buf;
 }
-/** Retry an empty recognition result only when the retained 16 kHz PCM contains
- * sustained sound. Ignore microphone DC offset and isolated clicks. */
+const FRAME = 320; // 20 ms at 16 kHz
+const MIN_VARIANCE = (32768 * 0.008) ** 2;
+function variance(samples: Int16Array, start: number, count: number) {
+  let sum = 0, squares = 0;
+  for (let i = start; i < start + count; i++) {
+    sum += samples[i];
+    squares += samples[i] ** 2;
+  }
+  return squares / count - (sum / count) ** 2;
+}
+
+/** Retry only sustained sound. Ignore microphone DC offset and isolated clicks. */
 export function hasSustainedAudio(pcm: ArrayBuffer): boolean {
   const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
-  const frame = 320; // 20 ms
-  const minVariance = (32768 * 0.008) ** 2;
   let activeFrames = 0;
-  for (let start = 0; start + frame <= samples.length; start += frame) {
-    let sum = 0, squares = 0;
-    for (let i = start; i < start + frame; i++) {
-      sum += samples[i];
-      squares += samples[i] ** 2;
-    }
-    const variance = squares / frame - (sum / frame) ** 2;
-    activeFrames = variance >= minVariance ? activeFrames + 1 : 0;
+  for (let start = 0; start + FRAME <= samples.length; start += FRAME) {
+    activeFrames = variance(samples, start, FRAME) >= MIN_VARIANCE ? activeFrames + 1 : 0;
     if (activeFrames >= 4) return true;
   }
   return false;
+}
+
+/** Only for an empty transcription. No per-frame series or audio is retained. */
+export function summarizeAsrInput(pcm: ArrayBuffer) {
+  const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
+  const n = samples.length;
+  let active = 0, longest = 0, run = 0, first = n, last = 0;
+  let peak = 0, clipped = 0, energy = 0;
+  for (let i = 0; i < n; i++) {
+    peak = Math.max(peak, Math.abs(samples[i]));
+    if (samples[i] === 32767 || samples[i] === -32768) clipped++;
+  }
+  for (let start = 0; start < n; start += FRAME) {
+    const count = Math.min(n - start, FRAME);
+    const level = variance(samples, start, count);
+    energy += level * count;
+    if (level >= MIN_VARIANCE && count === FRAME) {
+      first = Math.min(first, start);
+      last = start + count;
+      active += count;
+      run += count;
+      longest = Math.max(longest, run);
+    } else run = 0;
+  }
+  const db = (value: number) => Math.max(-100, Math.round(20 * Math.log10(value / 32768)));
+  return {
+    clip_ms: Math.floor(n / 16), active_ms: active / 16, longest_active_ms: longest / 16,
+    leading_quiet_ms: Math.floor(first / 16), trailing_quiet_ms: Math.floor((n - last) / 16),
+    peak_dbfs: db(peak), rms_dbfs: db(Math.sqrt(energy / (n || 1))),
+    clipped_permille: Math.round(1000 * clipped / (n || 1)),
+  };
 }
 
 /** Absolute output indices avoid per-block rounding and accumulated float drift. */

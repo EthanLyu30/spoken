@@ -70,7 +70,7 @@ class XfAsrClient:
         try:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT):
                 ws = await _connect(s)
-                phase = {"final": False}
+                phase = {"final": False, "sent_bytes": 0}
                 sender = asyncio.create_task(self._send(ws, pcm, language, phase=phase))
                 receiver = asyncio.create_task(self._recv(ws, transcript, started=started, phase=phase))
                 tasks = [sender, receiver]
@@ -128,6 +128,8 @@ class XfAsrClient:
                 }
                 first = False
             await ws.send(json.dumps(frame))
+            if phase is not None:
+                phase["sent_bytes"] = i + len(chunk)
             await asyncio.sleep(_SEND_INTERVAL)  # pace uploads without 1x replay
         # One explicit end marker also covers a single sub-40 ms audio frame.
         if phase is not None:
@@ -136,7 +138,10 @@ class XfAsrClient:
 
     async def _recv(self, ws, out: list[str], *, started: float, phase: dict | None = None) -> None:
         first_result = True
+        messages = candidates = 0
+        terminal = "missing"
         async for message in ws:
+            messages += 1
             resp = json.loads(message)
             if resp.get("code") != 0:
                 trace_attribute("provider_code", str(resp.get("code")))
@@ -151,9 +156,18 @@ class XfAsrClient:
                 first_result = False
             for seg in result.get("ws", []):
                 for cand in seg.get("cw", []):
+                    candidates += 1
                     out.append(cand.get("w", ""))
             if data.get("status") == 2:
+                terminal = "after_end" if phase and phase.get("final") else "early"
                 break
+        # Snapshot before waiting for the sender. A clean socket close alone
+        # does not establish that the provider returned an empty final.
+        trace_attribute("provider_final", terminal)
+        trace_attribute("provider_messages", messages)
+        trace_attribute("word_candidates", candidates)
+        if phase is not None:
+            trace_attribute("sent_bytes_at_end", phase.get("sent_bytes", 0))
 
 
 PartialCallback = Callable[[str], Awaitable[None]]
@@ -198,6 +212,11 @@ class XfAsrStream:
         self._provider_code: str | None = None
         self._failure_stage: str | None = None
         self._finalizing = False
+        self._sent_bytes = 0
+        self._sent_at_end: int | None = None
+        self._provider_final = "missing"
+        self._provider_messages = 0
+        self._word_candidates = 0
         self._closed = False
 
     @traced("asr.open", provider="xfyun")
@@ -244,7 +263,12 @@ class XfAsrStream:
                 self._first = False
             try:
                 await self._ws.send(json.dumps(frame))
+                self._sent_bytes += len(chunk)
             except Exception as exc:
+                if self._sent_at_end is not None:
+                    # A provider can finish and close before the next chunk.
+                    # The relay will exit here without calling finish().
+                    self._trace_receipt()
                 if self._error:
                     raise self._error from exc
                 raise XfAsrError("iFlytek ASR connection closed") from exc
@@ -271,7 +295,20 @@ class XfAsrStream:
             raise self._error
         if deadline is not None:
             raise XfAsrError("语音识别等待超时，请重试。") from deadline
-        return self._current_text()
+        return self._trace_receipt()
+
+    def _trace_receipt(self) -> str:
+        # The receiver inherited the finished open span. Record its observations
+        # on the caller's active relay or finalize span instead.
+        text = self._current_text()
+        trace_attribute("result_class", "nonempty" if text else "empty")
+        trace_attribute("provider_final", self._provider_final)
+        trace_attribute("provider_messages", self._provider_messages)
+        trace_attribute("word_candidates", self._word_candidates)
+        trace_attribute("audio_bytes", self._sent_bytes)
+        if self._sent_at_end is not None:
+            trace_attribute("sent_bytes_at_end", self._sent_at_end)
+        return text
 
     async def abort(self) -> None:
         """Tear down without waiting for a final result (call cancelled)."""
@@ -301,6 +338,7 @@ class XfAsrStream:
     async def _stream_recv(self) -> None:
         try:
             async for message in self._ws:  # type: ignore[union-attr]
+                self._provider_messages += 1
                 resp = json.loads(message)
                 if resp.get("code") != 0:
                     self._provider_code = str(resp.get("code"))
@@ -313,7 +351,12 @@ class XfAsrStream:
                     break
                 data = resp.get("data") or {}
                 result = data.get("result")
+                final = data.get("status") == 2
+                if final:
+                    self._provider_final = "after_end" if self._finalizing else "early"
+                    self._sent_at_end = self._sent_bytes
                 if result:
+                    self._word_candidates += sum(len(seg.get("cw", [])) for seg in result.get("ws", []))
                     self._apply(result)
                 text = self._current_text()
                 if text and text != self._last_text:
@@ -322,8 +365,10 @@ class XfAsrStream:
                         await self._on_partial(text)
                     except Exception:
                         pass  # a dropped caption must not kill the stream
-                if data.get("status") == 2:
+                if final:
                     break
+            else:
+                self._sent_at_end = self._sent_bytes
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # network / protocol mid-stream

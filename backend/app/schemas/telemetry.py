@@ -21,6 +21,32 @@ GLOBAL_DIAGNOSTIC_FIELDS = {"test_run_id", "provider_code"}
 SINK_DIAGNOSTIC_FIELDS = NATIVE_START_FIELDS | NATIVE_END_FIELDS | ASR_ATTEMPT_FIELDS | PRONUNCIATION_FIELDS | PLAYBACK_FIELDS | GLOBAL_DIAGNOSTIC_FIELDS
 
 
+class AsrInput(BaseModel):
+    """Whole-clip measurements only. No samples, device identifiers or captions."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    clip_ms: int = Field(ge=0, le=180_000)
+    active_ms: int = Field(ge=0, le=180_000)
+    longest_active_ms: int = Field(ge=0, le=180_000)
+    leading_quiet_ms: int = Field(ge=0, le=180_000)
+    trailing_quiet_ms: int = Field(ge=0, le=180_000)
+    peak_dbfs: int = Field(ge=-100, le=0)
+    rms_dbfs: int = Field(ge=-100, le=0)
+    clipped_permille: int = Field(ge=0, le=1000)
+    turn_end: Literal["silence", "limit"] | None = None
+    mic_state: Literal["live", "muted", "disabled", "ended", "unknown"] | None = None
+    partial_seen: bool | None = None
+    live_state: Literal["empty_final", "early_final", "failed", "unavailable", "local"] | None = None
+
+    @model_validator(mode="after")
+    def consistent_durations(self):
+        if self.longest_active_ms > self.active_ms or max(self.leading_quiet_ms, self.trailing_quiet_ms) > self.clip_ms:
+            raise ValueError("invalid signal duration")
+        if self.active_ms and self.leading_quiet_ms + self.active_ms + self.trailing_quiet_ms > self.clip_ms:
+            raise ValueError("signal intervals exceed clip length")
+        return self
+
+
 class BrowserTiming(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     operation: Literal["asr.transcribe", "asr.finalize", "asr.attempt", "speech.first_audio", "speech.playback", "speech.complete", "voice.first_audio", "voice.complete",
@@ -68,11 +94,12 @@ class BrowserTiming(BaseModel):
 
     stage: Literal["authorize", "open", "stream", "stream_final", "whole_clip", "http_buffered"] | None = None
     attempt: int | None = Field(default=None, ge=1, le=10, strict=True)
-    fallback_reason: Literal["none", "timeout", "disconnect", "provider_error", "empty", "http_error", "unavailable", "unknown"] | None = None
+    fallback_reason: Literal["none", "timeout", "disconnect", "provider_error", "empty", "early_final", "http_error", "unavailable", "unknown"] | None = None
     audio_bytes: int | None = Field(default=None, ge=0, le=5_760_000, strict=True)
+    asr_input: AsrInput | None = None
     result_class: Literal["empty", "nonempty"] | None = None
     provider_code: int | None = Field(default=None, ge=1, le=99999, strict=True)
-    asr_reason: Literal["empty", "incomplete", "timeout", "disconnect", "provider_error",
+    asr_reason: Literal["empty", "incomplete", "early_final", "timeout", "disconnect", "provider_error",
                         "http_error", "unavailable", "cancelled", "user_cancelled", "quota_cooldown", "unknown"] | None = None
     entry: Literal["turn_correction", "follow_read"] | None = None
 
@@ -89,10 +116,16 @@ class BrowserTiming(BaseModel):
         if (self.occurred_at_ms is not None or self.is_replay is not None) and not self.durable_asr:
             raise ValueError("delivery metadata belongs to durable ASR failures")
         supplied = self.model_fields_set - GLOBAL_DIAGNOSTIC_FIELDS
+        empty_turn = self.operation == "voice.complete" and self.asr_reason == "empty" and self.asr_input is not None
+        if "asr_input" in supplied and (
+            self.asr_input is None or self.asr_reason != "empty" or self.outcome != "error"
+            or self.operation not in {"voice.complete", "asr.transcribe"}
+        ):
+            raise ValueError("input diagnostics require an empty recognition")
         if "asr_reason" in supplied:
             expected = {"cancelled": "cancelled", "user_cancelled": "cancelled",
                         "timeout": "timeout"}.get(self.asr_reason, "error")
-            if not self.operation.startswith("asr.") or self.outcome != expected or self.asr_reason is None:
+            if (not self.operation.startswith("asr.") and not empty_turn) or self.outcome != expected or self.asr_reason is None:
                 raise ValueError("invalid recognition failure classification")
         if self.operation != "speech.native_end" and self.duration_ms > 300_000:
             raise ValueError("duration_ms exceeds the operation limit")

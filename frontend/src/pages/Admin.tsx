@@ -31,6 +31,7 @@ const clozeReasons: Record<string, string> = {
 };
 const asrReasonLabels: Record<string, string> = {
   empty: "识别未返回文字。单凭空转写无法判断麦克风输入或供应商的状态。",
+  early_final: "客户端发送结束标记前已收到供应商最终帧。请查看同一轮的整段录音识别结果。",
   incomplete: "识别只取得部分转写，需确认或重录。",
   timeout: "识别等待超时。此记录由识别期限触发。",
   disconnect: "识别连接断开或网络请求失败。",
@@ -54,6 +55,12 @@ const measurementLabels: Record<string, string> = {
   speech_fallback_failure: "回退音色失败原因",
   speech_fallback_error_code: "回退音色错误码",
   asr_reason: "识别结果分类", provider_code: "供应商错误码",
+  clip_ms: "录音时长（ms）", active_ms: "超过音量阈值（ms）", longest_active_ms: "最长连续超阈值（ms）",
+  leading_quiet_ms: "开头低音量（ms）", trailing_quiet_ms: "结尾低音量（ms）",
+  peak_dbfs: "输入峰值（dBFS）", rms_dbfs: "去直流有效电平（dBFS）", clipped_permille: "满幅采样占比（‰）",
+  turn_end: "结束条件", mic_state: "收尾时的麦克风", partial_seen: "曾收到非空字幕", live_state: "实时识别状态",
+  provider_final: "供应商最终帧", provider_messages: "供应商响应帧数", word_candidates: "候选词数（含空白）",
+  sent_bytes_at_end: "接收结束时已发音频（字节）",
   db_acquire: "获取数据库连接（ms）", db_query: "执行数据库查询（ms）", db_pool_timeouts: "数据库连接池超时次数",
   llm_tcp: "模型 TCP 建连（ms）", llm_tls: "模型 TLS 握手（ms）",
   llm_headers: "等待模型响应头阶段（ms）", llm_response_headers: "模型请求至响应头（ms）",
@@ -74,6 +81,13 @@ const speechFallbackFailures: Record<string, string> = {
   speak_exception: "调用系统朗读时抛出异常", native_error: "播放过程中报错", completion_timeout: "等待播放结束超时",
 };
 const speechDiagnosticValues: Record<string, Record<string, string>> = {
+  turn_end: { limit: "达到单轮时限", silence: "检测到停顿" },
+  partial_seen: { true: "是", false: "否" },
+  mic_state: { live: "正常开启", muted: "暂时无输入", disabled: "已禁用", ended: "已结束", unknown: "未知" },
+  fallback_reason: { early_final: "供应商提前结束识别" },
+  live_state: { empty_final: "最终文字为空", early_final: "供应商在录音结束前返回最终帧", failed: "实时识别失败",
+    unavailable: "未就绪", local: "使用本机识别" },
+  provider_final: { after_end: "发送结束标记后收到", early: "发送结束标记前收到", missing: "未收到" },
   voice_initial_state: { english_available: "已有英语音色", unsupported: "接口不可用", empty_list: "列表为空",
     no_english_voice: "列表没有英语音色", lookup_failed: "读取音色出错" },
   voice_discovery_trigger: voiceDiscoveryTriggers,
@@ -696,6 +710,14 @@ function TraceDetail({ detail, onInspect, onClose }: { detail: AdminTrace; onIns
   const failed = detail.outcome === "error" || detail.outcome === "timeout";
   const cancelled = detail.source === "browser" && detail.outcome === "cancelled";
   const diagnostic = detail.spans?.find(span => span.name === detail.operation)?.attributes;
+  const recognition = detail.source === "server"
+    ? detail.spans?.find(span => ["asr.transcribe", "asr.finalize", "asr.relay"].includes(span.name)
+      && span.attributes?.result_class === "empty")?.attributes
+    : undefined;
+  const emptyInput = diagnostic?.asr_reason === "empty" && typeof diagnostic.clip_ms === "number"
+    && typeof diagnostic.active_ms === "number"
+    ? `录音 ${ms(diagnostic.clip_ms)}，超过音量阈值 ${ms(diagnostic.active_ms)}。检测到声音不代表录到了人声。`
+    : undefined;
   const asrReason = typeof diagnostic?.asr_reason === "string" ? asrReasonLabels[diagnostic.asr_reason] : undefined;
   const interrupted = diagnostic?.error_code === "canceled" || diagnostic?.error_code === "interrupted";
   const timedOutWhilePaused = diagnostic?.reason === "completion_timeout" && Number(diagnostic.pause_count) > 0;
@@ -740,10 +762,16 @@ function TraceDetail({ detail, onInspect, onClose }: { detail: AdminTrace; onIns
       </>}
       <div><dt>响应</dt><dd>{detail.source === "browser" ? "不适用 HTTP 状态" : detail.http_status == null ? "HTTP 状态未采集" : `HTTP ${detail.http_status}`}</dd></div><div><dt>发布版本</dt><dd>{releaseLabel(detail.release)}{isTestRelease(detail.release) && "（测试样本）"}</dd></div>{detail.test_run_id && <div><dt>测试批次</dt><dd>{detail.test_run_id}</dd></div>}{detail.source === "server" && <div><dt>模型首文本</dt><dd>{ms(detail.ttft_ms)}</dd></div>}</dl>
     {detail.audience === "guest" && <p className="admin-detail-cost">游客练习请求<small>近 7 天的保留样本按发生时间计入用户运营。</small></p>}
+    {recognition && <p className="admin-notice">
+      {recognition.provider_final === "missing" ? "连接已关闭，未收到供应商最终帧，无法确认完整的识别结果。"
+        : recognition.provider_final === "early" ? "供应商提前返回了空结果。可对比接收结束时已发字节数与上传总量。"
+        : recognition.provider_final === "after_end" ? "已收到供应商最终帧，识别文字为空。请对照同一轮浏览器的录音电平。"
+        : "请求已完成，识别文字为空。此样本未记录供应商最终帧。"}
+    </p>}
     {detail.outcome === "fallback" && <p className="admin-notice">
       {clozeReasons[detail.error_cause_type ?? ""] ?? "中文题面无法提示这处改动"}，练习会切换为填空。</p>}
     {(failed || cancelled) && <section className="admin-failure-context"><h3><TriangleAlert size={16} />{cancelled ? "取消线索" : "失败线索"}</h3>
-      {detail.source === "browser" ? <p>{browserDiagnosis}</p>
+      {detail.source === "browser" ? <p>{browserDiagnosis}{emptyInput}</p>
         : detail.error_type ? <><div className="admin-error-types"><code>{detail.error_type}</code>{detail.error_cause_type && <><ArrowRight size={13} /><code>{detail.error_cause_type}</code></>}</div><p>已采集异常类名；可按调用时间和编号核对服务端日志。</p></>
         : detail.http_status != null && detail.http_status >= 400 ? <p>服务返回 HTTP {detail.http_status}，响应中的具体错误内容未留存。</p>
         : <p>此记录未采集异常类型，无法仅凭耗时判断原因；请结合时间和路径核对服务端日志。</p>}

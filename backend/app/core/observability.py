@@ -31,7 +31,8 @@ _ATTRS = {"provider", "model", "attempt", "cache_hit", "input_tokens", "output_t
           "input_chars", "output_chars", "audio_bytes", "engine", "transport",
           "error_type", "ttft_ms", "scoring_version", "answer_count", "provider_status",
           "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "result_class", "entry",
-          "provider_code", "failure_stage", "test_run_id"}
+          "provider_code", "failure_stage", "test_run_id",
+          "provider_final", "provider_messages", "word_candidates", "sent_bytes_at_end"}
 
 
 def _attributes(values):

@@ -62,12 +62,58 @@ describe("direct cloud ASR transport", () => {
     expect(socket.readyState).toBe(Socket.CLOSED);
   });
 
+  it("reports an early provider final separately from a disconnected socket", async () => {
+    const first = await ready();
+    first.stream.send(new ArrayBuffer(1280));
+    first.socket.result({ status: 2 });
+    expect(first.onClose).toHaveBeenCalledWith(undefined, "early_final");
+    const dropped = await ready();
+    dropped.stream.send(new ArrayBuffer(1280));
+    dropped.socket.onclose?.();
+    expect(dropped.onClose.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect(dropped.onClose.mock.calls[0][1]).toBeUndefined();
+  });
+
   it("resolves a real empty final without turning it into a transport failure", async () => {
     const { stream, socket } = await ready();
     stream.send(new Uint8Array(1280).fill(1).buffer);
     const final = stream.finishUtterance();
     socket.result({ status: 2 });
     await expect(final).resolves.toBe("");
+  });
+
+  it.each(["live", "whole"])("reports an early final consistently on the %s route and recovers once", async route => {
+    const { postAsr } = await import("./api");
+    const { createLiveTranscription } = await import("./transcribe");
+    const reports: Record<string, unknown>[] = [];
+    let recovered = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/api/asr/session")) return Response.json({
+        url: "wss://iat-api.xfyun.cn/v2/iat?authorization=test", app_id: "test",
+      });
+      if (String(url).endsWith("/api/asr")) {
+        recovered++;
+        return Response.json({ text: "complete utterance" });
+      }
+      reports.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 202 });
+    });
+    const pcm = new ArrayBuffer(1280 * 16);
+    const live = route === "live" ? createLiveTranscription() : undefined;
+    live?.send(pcm);
+    const whole = live ? undefined : postAsr(pcm);
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(1));
+    const socket = Socket.instances[0];
+    socket.onopen?.();
+    await vi.waitFor(() => expect(socket.frames.length).toBeGreaterThan(0));
+    socket.result({ status: 2 });
+    await expect(live ? live.finish(pcm) : whole).resolves.toBe("complete utterance");
+    expect(recovered).toBe(1);
+    expect(reports).toContainEqual(expect.objectContaining({
+      operation: route === "live" ? "asr.finalize" : "asr.attempt", asr_reason: "early_final",
+    }));
+    expect(reports).toContainEqual(expect.objectContaining({ stage: "http_buffered", fallback_reason: "early_final" }));
+    expect(JSON.stringify(reports)).not.toMatch(/disconnect|complete utterance/);
   });
 
   it("does not use a delayed successful signature after quota cooling", async () => {

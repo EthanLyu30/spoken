@@ -278,6 +278,47 @@ def test_shared_browser_diagnostic_fields_reach_the_sink_by_operation():
             app.state.telemetry_sink = previous
 
 
+def test_empty_asr_accepts_bounded_signal_statistics_only_for_unrecognized_audio(monkeypatch):
+    from types import SimpleNamespace
+    records = []
+
+    async def store(record):
+        records.append(record)
+        return True
+
+    monkeypatch.setattr(app.state, "telemetry_sink",
+                        SimpleNamespace(submit=records.append, submit_persisted=store), raising=False)
+    client = TestClient(app)
+    levels = dict(clip_ms=4160, active_ms=2640, longest_active_ms=2640,
+                  leading_quiet_ms=0, trailing_quiet_ms=1520, peak_dbfs=-25, rms_dbfs=-30, clipped_permille=0)
+    body = dict(operation="asr.transcribe", outcome="error", asr_reason="empty", duration_ms=770,
+                event_id="a" * 32, is_replay=True, asr_input=levels)
+    saved = client.post("/api/telemetry/client", json=body)
+    assert saved.status_code == 202 and saved.headers["X-Telemetry-Stored"] == "1"
+    attrs = json.loads(records[0]["spans_json"])[0]["attributes"]
+    assert levels.items() <= attrs.items()
+    turn = {**levels, "turn_end": "limit", "mic_state": "muted", "partial_seen": False,
+            "live_state": "early_final"}
+    voice = dict(operation="voice.complete", duration_ms=5400, outcome="error", asr_reason="empty", asr_input=turn)
+    assert client.post("/api/telemetry/client", json=voice).status_code == 202
+    assert turn.items() <= json.loads(records[1]["spans_json"])[0]["attributes"].items()
+    for bad in [{"text": "private"}, {"audio": "raw"}, {"mic_state": "microphone name"},
+                {"active_ms": 9000}, {"longest_active_ms": 3040}, {"clip_ms": -1},
+                {"leading_quiet_ms": True}, {"clipped_permille": 1001}, {"peak_dbfs": 1}, {"rms_dbfs": -200}]:
+        assert client.post("/api/telemetry/client", json={**body, "asr_input": {**levels, **bad}}).status_code == 422
+    for bad in [dict(operation="asr.finalize"), dict(asr_reason="disconnect"), dict(outcome="ok"),
+                dict(operation="speech.complete")]:
+        assert client.post("/api/telemetry/client", json={**voice, **bad}).status_code == 422
+    assert len(records) == 2
+    fallback = dict(operation="asr.attempt", stage="http_buffered", attempt=2, fallback_reason="early_final",
+                    audio_bytes=481280, duration_ms=5300, outcome="error", asr_reason="empty")
+    assert client.post("/api/telemetry/client", json=fallback).status_code == 202
+    assert json.loads(records[2]["spans_json"])[0]["attributes"]["fallback_reason"] == "early_final"
+    early = dict(operation="asr.finalize", transport="direct", asr_reason="early_final", duration_ms=1, outcome="error")
+    assert client.post("/api/telemetry/client", json=early).status_code == 202
+    assert json.loads(records[3]["spans_json"])[0]["attributes"]["asr_reason"] == "early_final"
+
+
 def test_browser_test_run_id_accepts_payload_or_header():
     from types import SimpleNamespace
     records = []
