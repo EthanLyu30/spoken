@@ -31,6 +31,17 @@ function renderCafe() {
   </Routes></MemoryRouter>);
 }
 
+it("offers only this scene's saved expression and allows opting out before speaking", async () => {
+  vi.mocked(getCoaching).mockResolvedValue({ revision: "here", examples: [], patterns: [], practice_expression: "oat milk" });
+  renderCafe();
+  const target = await screen.findByRole("checkbox", { name: /带着收藏练.*oat milk/ });
+  expect(target).toBeChecked();
+  await userEvent.click(target);
+  expect(target).not.toBeChecked();
+  await userEvent.click(screen.getByRole("link", { name: "开始对话" }));
+  expect(screen.getByText("/practice/cafe?focus=articles")).toBeVisible();
+});
+
 it("lets a learner replace a café phrase and remove it from the interactive menu", async () => {
   const user = userEvent.setup();
   type Cue = {id: string; keyword: string; meaning: string; sentence: string; kind: string};

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { getWordRetest, getWords, readGuestHistory, savePractice, reviewWord, postSession, rateWordRetest, startWordRetest } from "./api";
+import { checkWordTranslation, deleteWord, getWordRetest, getWords, patchWord, patchWordTopic, readGuestHistory,
+  savePractice, reviewWord, postSession, rateWordRetest, startWordRetest } from "./api";
 afterEach(() => vi.unstubAllGlobals());
 
 it("opts vocabulary reads and writes into the learning-aware response", async () => {
@@ -59,6 +60,33 @@ it("sends the original word timestamp with its full precision and rating receipt
   });
 });
 
+it("binds edits, grading and deletion to the displayed word and prompt", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+  const word = { id: 42, created_at: "2026-11-25T11:45:10.123456+08:00" };
+  await patchWord(word, true);
+  await patchWordTopic(word, null);
+  await checkWordTranslation(word.id, "brand new", new AbortController().signal, word.created_at, "全新的");
+  await deleteWord(word);
+  expect(fetcher.mock.calls.slice(0, 3).map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { mastered: true, created_at: word.created_at },
+    { topic: null, created_at: word.created_at },
+    { answer: "brand new", created_at: word.created_at, expected_prompt: "全新的" },
+  ]);
+  const [url, init] = fetcher.mock.calls[3];
+  expect(init.method).toBe("DELETE");
+  expect(url).toMatch(/\/api\/words\/42\?created_at=/);
+  expect(new URL(url, "https://app.test").searchParams.get("created_at")).toBe(word.created_at);
+});
+
+it("sends at most 1200 Unicode characters of a long legacy review prompt", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+  const prompt = "答".repeat(1199) + "🗓";
+  await checkWordTranslation(1, "reply", new AbortController().signal, "2026-12-01", "  " + prompt + "。 ");
+  expect(JSON.parse(String(fetcher.mock.calls[0][1].body)).expected_prompt).toBe(prompt);
+});
+
 it("sends the activity only for an explicitly scoped word review", async () => {
   const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
   vi.stubGlobal("fetch", fetcher);
@@ -72,6 +100,17 @@ it("sends the activity only for an explicitly scoped word review", async () => {
     { remembered: false, client_request_id: "due-once", activity: "due" },
     { remembered: false, uncertain: true, client_request_id: "early-once", activity: "early" },
     { remembered: true },
+  ]);
+});
+
+it("keeps actual recall separate from the chosen rating and the retest learning snapshot", async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+  await reviewWord(1, true, undefined, "rating", "2026-12-01", "early", "guided");
+  await rateWordRetest("round", 0, "uncertain", { learning: true, last_reviewed: null, recall: "first" });
+  expect(fetcher.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { remembered: true, client_request_id: "rating", created_at: "2026-12-01", activity: "early", recall: "guided" },
+    { rating: "uncertain", spaced: true, learning_snapshot: { learning: true, last_reviewed: null }, recall: "first" },
   ]);
 });
 

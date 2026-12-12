@@ -6,7 +6,7 @@ import Home from "./Home";
 const loaded = vi.hoisted(() => ({ scenes: vi.fn(), prep: vi.fn(), conversation: vi.fn() }));
 const claim = vi.hoisted(() => vi.fn());
 const activity = vi.hoisted(() => ({ streakDays: 12 as number | undefined }));
-const attendance = vi.hoisted(() => ({ streak: 4 as number | undefined, checkedIn: false }));
+const attendance = vi.hoisted(() => ({ streak: 4 as number | undefined, checkedIn: false, goalCount: 3 }));
 vi.mock("./Scenes", () => { loaded.scenes(); return { default: () => null }; });
 vi.mock("./PracticePrep", () => { loaded.prep(); return { default: () => null }; });
 vi.mock("./Conversation", () => { loaded.conversation(); return { default: () => null }; });
@@ -17,14 +17,22 @@ vi.mock("../hooks/useProfileData", () => ({
 vi.mock("../hooks/useRewardWallet", () => ({
   useRewardWallet: () => ({
     wallet: attendance.streak === undefined ? null : { date: "2026-11-29", streak: attendance.streak, coins: 25, checkin_coins: 5, checked_in: attendance.checkedIn,
-      goal_count: 3, goal_target: 3, goal_coins: 15, goal_claimed: false, weekly: { goals: [] } },
+      goal_count: attendance.goalCount, goal_target: 3, goal_coins: 15, goal_claimed: false, weekly: { goals: [] } },
     pending: false, notice: "", error: "", refresh: vi.fn(), change: claim,
   }),
 }));
 vi.mock("../components/BackendStatus", () => ({ BackendStatus: () => null }));
 vi.mock("../components/FeedbackEntry", () => ({ PipFeedbackBubble: () => null }));
 
-afterEach(() => { activity.streakDays = 12; attendance.streak = 4; attendance.checkedIn = false; });
+afterEach(() => { activity.streakDays = 12; attendance.streak = 4; attendance.checkedIn = false; attendance.goalCount = 3; });
+
+it("keeps today's progress and the reward on the same Beijing day", () => {
+  attendance.goalCount = 0;
+  render(<MemoryRouter><Home /></MemoryRouter>);
+  expect(screen.getByRole("progressbar", { name: /今日已完成 0 次/ })).toHaveAttribute("aria-valuenow", "0");
+  expect(screen.getByRole("button", { name: /练习 0\/3/ })).toBeDisabled();
+  expect(screen.queryByText(/今天的目标已完成/)).not.toBeInTheDocument();
+});
 
 it("routes speaking and vocabulary review to different destinations and preloads the scenes", async () => {
   render(<MemoryRouter><Home /></MemoryRouter>);

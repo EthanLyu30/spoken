@@ -1,11 +1,42 @@
 /** Microphone capture with incremental 16 kHz / PCM16 output and a complete clip. */
 import { createCaptureProcessor } from "./audioCapture";
 import { IncrementalPcm16 } from "./incrementalPcm";
+import { reportTiming } from "./telemetry";
 export { floatToPcm16, resampleTo16k } from "./incrementalPcm";
 export interface ActiveRecorder {
   stop: () => Promise<ArrayBuffer>;
 }
-export async function startRecording(onPcm?: (pcm: ArrayBuffer) => void, signal?: AbortSignal): Promise<ActiveRecorder> {
+/** Include denied and abandoned permission prompts even when the browser
+ * leaves getUserMedia pending. An abort after startup isn't another attempt. */
+export async function measureMicStart<T>(start: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const started = performance.now();
+  let reported = false;
+  const report = (outcome: "ok" | "error" | "cancelled") => {
+    if (reported) return;
+    reported = true;
+    reportTiming("mic.start", performance.now() - started, { outcome });
+  };
+  const cancel = () => report("cancelled");
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    const result = await start();
+    signal?.throwIfAborted();
+    report("ok");
+    return result;
+  } catch (error) {
+    report(signal?.aborted ? "cancelled" : "error");
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export function startRecording(onPcm?: (pcm: ArrayBuffer) => void, signal?: AbortSignal): Promise<ActiveRecorder> {
+  return measureMicStart(() => acquireRecorder(onPcm, signal), signal);
+}
+
+async function acquireRecorder(onPcm?: (pcm: ArrayBuffer) => void, signal?: AbortSignal): Promise<ActiveRecorder> {
   signal?.throwIfAborted();
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },

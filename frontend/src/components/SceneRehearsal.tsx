@@ -12,6 +12,9 @@ import { usePracticePlayback } from "../hooks/usePracticePlayback";
 import type { useSceneCues } from "../hooks/useSceneCues";
 import type { CoachingExample, CustomScene } from "../lib/api";
 import { replayHref, replayReference } from "../lib/practiceCorrections";
+import { getAuthGeneration } from "../lib/authToken";
+import { selectExpression } from "../lib/sceneExpression";
+import { createPracticeId } from "../lib/sessionSave";
 import { useRewardEquipped } from "../lib/rewards";
 import { InteractiveEnglishText } from "./dictionary/InteractiveEnglishText";
 import { DictionarySceneContext } from "./dictionary/DictionaryContext";
@@ -65,11 +68,14 @@ function Recall({ example, matches }: { example: CoachingExample; matches: (text
   </div>;
 }
 
-export function SceneRehearsal({ scenarioId, customScene, title, goal, icon: Icon, minutes, library, examples, practiceUrl, children, cueHeading }: {
+export function SceneRehearsal({ scenarioId, customScene, title, goal, icon: Icon, minutes, library, examples, practiceUrl, children, cueHeading, expression }: {
   scenarioId: string; customScene?: CustomScene | null; title: string; goal: string; icon: LucideIcon; minutes?: number;
   library: ReturnType<typeof useSceneCues>; examples: CoachingExample[]; practiceUrl: string;
-  children?: ReactNode; cueHeading: string;
+  children?: ReactNode; cueHeading: string; expression?: string | null;
 }) {
+  const [practiceKey] = useState(createPracticeId);
+  const [includeExpression, setIncludeExpression] = useState(true);
+  const generation = getAuthGeneration();
   const [choice, setChoice] = useState({ id: "", takes: 0, direction: 0 });
   const [paused, setPaused] = useState(false);
   const reduced = useSyncExternalStore(subscribeMotion, prefersStill);
@@ -142,10 +148,9 @@ export function SceneRehearsal({ scenarioId, customScene, title, goal, icon: Ico
             currentTarget.style.removeProperty("--pan-x"); currentTarget.style.removeProperty("--pan-y");
           }}>
             {isCafe ? <img className="rehearsal-backdrop" src={counter} alt="" draggable={false} />
-              : <div className="rehearsal-backdrop rehearsal-atlas" aria-hidden="true" style={{
-                backgroundImage: `url(${theme.atlas})`,
-                backgroundPosition: `${(theme.cell % 3) * 50}% ${Math.floor(theme.cell / 3) * 50}%`,
-              }} />}
+              : <img className="rehearsal-backdrop rehearsal-atlas" src={theme.image}
+                srcSet={`${theme.small} 360w, ${theme.image} 512w`} sizes="(max-width: 405px) 360px, 512px"
+                alt="" draggable={false} />}
             <div className="rehearsal-pip" data-direction={choice.direction} style={{ left: `${pipX}%` }} aria-hidden="true">
               <div key={choice.takes} className={choice.takes ? "rehearsal-hop" : undefined}><img src={pip} alt="" draggable={false} /></div>
             </div>
@@ -211,7 +216,14 @@ export function SceneRehearsal({ scenarioId, customScene, title, goal, icon: Ico
             {remaining.length > 2 && <details><summary>更多原句（{remaining.length - 2}）</summary>
               <CoachingExamples examples={remaining.slice(2)} showReference /></details>}
           </aside>}
-          <div className="rehearsal-start"><Link to={practiceUrl} className="coaching-primary">{isCafe ? "开始对话" : "开始场景练习"} <ArrowRight size={18} /></Link></div>
+          {expression && <label className="scene-expression-option">
+            <input type="checkbox" checked={includeExpression} onChange={event => setIncludeExpression(event.target.checked)} />
+            <span>带着收藏练 <strong lang="en">{expression}</strong></span>
+          </label>}
+          <div className="rehearsal-start"><Link to={practiceUrl} className="coaching-primary" state={{ practiceKey }}
+            onClick={() => selectExpression(practiceKey, scenarioId, customScene ?? null,
+              includeExpression && expression ? expression : null, generation)}>
+            {isCafe ? "开始对话" : "开始场景练习"} <ArrowRight size={18} /></Link></div>
         </section>
       </div>
     </main>

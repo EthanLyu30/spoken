@@ -11,7 +11,8 @@ interface SessionState {
   messages: ChatMessage[];
   markedCorrections: Correction[];
   custom: CustomScene | null;
-  setSession: (scenarioId: string, messages: ChatMessage[], practiceId: string, markedCorrections?: Correction[], custom?: CustomScene | null) => void;
+  practiceExpression?: string;
+  setSession: (scenarioId: string, messages: ChatMessage[], practiceId: string, markedCorrections?: Correction[], custom?: CustomScene | null, practiceExpression?: string) => void;
   clear: () => void;
 }
 
@@ -21,6 +22,7 @@ export const useSession = create<SessionState>((set) => ({
   messages: [],
   markedCorrections: [],
   custom: null,
-  setSession: (scenarioId, messages, practiceId, markedCorrections = [], custom = null) => set({ scenarioId, messages, practiceId, markedCorrections, custom }),
-  clear: () => set({ scenarioId: null, practiceId: null, messages: [], markedCorrections: [], custom: null }),
+  setSession: (scenarioId, messages, practiceId, markedCorrections = [], custom = null, practiceExpression) =>
+    set({ scenarioId, messages, practiceId, markedCorrections, custom, practiceExpression }),
+  clear: () => set({ scenarioId: null, practiceId: null, messages: [], markedCorrections: [], custom: null, practiceExpression: undefined }),
 }));

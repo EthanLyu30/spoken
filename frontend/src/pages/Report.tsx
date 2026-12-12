@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   Download,
@@ -14,13 +14,16 @@ import { ProgressBar } from "../components/ui/ProgressBar";
 import { Button } from "../components/ui/Button";
 import { InteractiveEnglishText } from "../components/dictionary/InteractiveEnglishText";
 import { DictionarySceneContext } from "../components/dictionary/DictionaryContext";
-import { sceneWordOrigin } from "../lib/wordOrigin";
+import { savedExpressions, sceneWordOrigin } from "../lib/wordOrigin";
+import { usedExpression } from "../lib/sceneExpression";
 import { isDeletedPractice, recordCreationQuery } from "../lib/practiceRecordStatus";
 import { useSession } from "../store/session";
+import { useCustomScene } from "../store/custom";
 import { getSession, postFeedback, type FeedbackResponse, type SessionDetail } from "../lib/api";
 import { useAuth } from "../store/auth";
 import { useWords } from "../store/words";
 import { persistSessionOnce, unscoredSession } from "../lib/sessionSave";
+import { forgetReport, latestReport, pendingReport, rememberReport, settleReport } from "../lib/reportDraft";
 import { getAuthGeneration } from "../lib/authToken";
 import { getScenario } from "../data/scenarios";
 import { includeMarkedCorrections } from "../lib/practiceCorrections";
@@ -30,7 +33,7 @@ const SCORE_COLORS = ["#ff6f5e", "#ff9f45", "#41c08c", "#57b7e8"];
 const backLink =
   "inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-4 py-2 text-sm font-semibold text-ink shadow-soft transition-transform hover:-translate-y-0.5";
 
-type ReportSession = Pick<ReturnType<typeof useSession.getState>, "scenarioId" | "practiceId" | "messages" | "markedCorrections" | "custom">;
+type ReportSession = Pick<ReturnType<typeof useSession.getState>, "scenarioId" | "practiceId" | "messages" | "markedCorrections" | "custom" | "practiceExpression">;
 type SavedAssessment = Awaited<ReturnType<typeof persistSessionOnce>>;
 
 function reportFromSaved(scenarioId: string, saved: NonNullable<SavedAssessment>, candidate?: FeedbackResponse): FeedbackResponse | null {
@@ -52,8 +55,17 @@ export default function Report() {
 
 function ActiveReport({id}: {id?: string}) {
   const session = useSession();
-  if (!id || session.practiceId !== id) return <EmptyReport />;
-  return <ReportContent session={session} />;
+  const [restored] = useState(() => id && session.practiceId !== id ? pendingReport(id) : null);
+  const active = session.practiceId === id ? session : restored;
+  useEffect(() => {
+    if (id && active && !latestReport(id)) rememberReport(id);
+  }, [id, active]);
+  if (!id) return <EmptyReport />;
+  if (active) return <ReportContent session={active} />;
+  const link = latestReport(id);
+  return link?.id && link.createdAt
+    ? <SavedReport id={String(link.id)} createdAt={link.createdAt} practiceId={id} />
+    : <EmptyReport />;
 }
 
 function EmptyReport() {
@@ -62,14 +74,12 @@ function EmptyReport() {
       <Buddy mood="happy" size={150} className="mx-auto" />
       <h1 className="mt-4 font-display text-2xl font-semibold text-ink">还没有可复盘的对话</h1>
       <p className="mt-2 text-muted">已保存的对话可以在练习历史里查看。</p>
-      <Link to="/progress" className="mt-6 inline-block">
-        <Button size="lg">查看练习历史</Button>
-      </Link>
+      <Link to="/progress" className="ui-button mt-6">查看练习历史</Link>
     </div>
   </div>;
 }
 
-function SavedReport({id, createdAt}: {id: string; createdAt?: string}) {
+function SavedReport({id, createdAt, practiceId}: {id: string; createdAt?: string; practiceId?: string}) {
   const [detail, setDetail] = useState<SessionDetail | null>();
   useEffect(() => {
     const generation = getAuthGeneration();
@@ -77,10 +87,23 @@ function SavedReport({id, createdAt}: {id: string; createdAt?: string}) {
     const current = () => !controller.signal.aborted && generation === getAuthGeneration();
     if (!/^\d{1,15}$/.test(id) || Number(id) < 1) { setDetail(null); return; }
     void getSession(Number(id), controller.signal, createdAt).then(result => {
-      if (current()) setDetail(result);
-    }).catch(() => { if (current()) setDetail(null); });
+      if (!current()) return;
+      // Scored sessions intentionally omit the client receipt. Both parts
+      // of the saved record identity must still match, including microseconds.
+      if (practiceId && (result.id !== Number(id) || result.created_at !== createdAt ||
+          (result.client_session_id == null ? !Number.isFinite(result.overall) : result.client_session_id !== practiceId))) {
+        forgetReport(practiceId);
+        setDetail(null);
+        return;
+      }
+      setDetail(result);
+    }).catch(error => {
+      if (!current()) return;
+      if (practiceId && (isDeletedPractice(error) || error?.status === 404)) forgetReport(practiceId);
+      setDetail(null);
+    });
     return () => controller.abort();
-  }, [id, createdAt]);
+  }, [id, createdAt, practiceId]);
   if (!detail) return <main className="mx-auto max-w-3xl px-5 py-10">
     <p role="status">{detail === null ? "暂时无法打开这次对话。" : "正在读取这次对话…"}</p>
     <Link to="/progress">返回练习历史</Link>
@@ -95,6 +118,18 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
   const generation = useRef(getAuthGeneration()).current;
   const { scenarioId, practiceId, messages, markedCorrections: marked, custom: customScene } = session;
   const isCustom = scenarioId === "custom";
+  const navigate = useNavigate();
+  function practiceAgain() {
+    if (generation !== getAuthGeneration()) return;
+    if (isCustom) {
+      if (!customScene) {
+        navigate("/custom");
+        return;
+      }
+      useCustomScene.getState().setScene(customScene);
+    }
+    navigate(`/prepare/${scenarioId}`);
+  }
   const scenario =
     scenarioId && !isCustom ? getScenario(scenarioId) : undefined;
   const sceneLabel =
@@ -116,10 +151,23 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
   const [attempt, setAttempt] = useState(0);
   // phrase index -> saved word id, so the chip can toggle collect / un-collect.
   const words = useWords((s) => s.words);
+  const savedPhrases = useMemo(() => savedExpressions(words, scenarioId), [words, scenarioId]);
   const ensureWords = useWords((s) => s.ensureLoaded);
   const collect = useWords((s) => s.collect);
   const removeWord = useWords((s) => s.remove);
   const reqId = useRef(0);
+
+  async function saveReport(sceneId: string, receipt: string, candidate?: FeedbackResponse | null) {
+    try {
+      const result = await persistSessionOnce(sceneId, messages, candidate ?? unscoredSession(marked), receipt, generation, customScene);
+      // A write can finish after navigation. Retire only its own draft.
+      if (!storedDetail) settleReport(generation, receipt, sceneId, customScene, result);
+      return result;
+    } catch (error) {
+      if (!storedDetail && isDeletedPractice(error)) settleReport(generation, receipt, sceneId, customScene, "deleted");
+      throw error;
+    }
+  }
 
   useEffect(() => {
     ensureWords();
@@ -133,7 +181,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
     const saveResult = async (candidate?: FeedbackResponse) => {
       if (!practiceId) { if (candidate && current()) setFeedback(candidate); return; }
       try {
-        const result = await persistSessionOnce(scenarioId, messages, candidate ?? unscoredSession(marked), practiceId, generation, customScene);
+        const result = await saveReport(scenarioId, practiceId, candidate);
         if (!current()) return;
         const canonical = result ? reportFromSaved(scenarioId, result, candidate) : null;
         if (result?.id && result.createdAt && result.corrections) {
@@ -179,7 +227,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
     if (!scenarioId || !practiceId || saving || generation !== getAuthGeneration()) return;
     setSaving(true);
     try {
-      const result = await persistSessionOnce(scenarioId, messages, feedback ?? unscoredSession(marked), practiceId, generation, customScene);
+      const result = await saveReport(scenarioId, practiceId, feedback);
       if (generation === getAuthGeneration()) {
         const canonical = result ? reportFromSaved(scenarioId, result, feedback ?? undefined) : null;
         if (result?.id && result.createdAt && result.corrections) {
@@ -264,12 +312,8 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
               <Button onClick={() => setAttempt((value) => value + 1)}>
                 重试生成
               </Button>
-              <Link to={`/prepare/${scenarioId}`}>
-                <Button variant="soft">回到对话</Button>
-              </Link>
-              <Link to="/">
-                <Button variant="ghost">回首页</Button>
-              </Link>
+              <Button variant="soft" onClick={practiceAgain}>{isCustom && !customScene ? "新建场景" : "重新练习"}</Button>
+              <Link to="/" className="ui-link">回首页</Link>
             </div>
           </section>
         )}
@@ -290,6 +334,11 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
             <PracticeSummary scene={sceneLabel} summary={feedback.summary} score={feedback.overall}>
               {saved ? "这次对话已计入练习进度" : "本次评分"}
             </PracticeSummary>
+            {session.practiceExpression && <section className="mt-4 border-l-2 border-coral-deep pl-4">
+              <h2 className="font-semibold">{usedExpression(messages, session.practiceExpression)
+                ? "用到了收藏的表达" : "这次还没用到原表达"}</h2>
+              <p lang="en" className="break-words text-muted">{session.practiceExpression}</p>
+            </section>}
 
             <div className="mt-6 grid gap-6 md:grid-cols-2">
               <section className="card p-6">
@@ -341,7 +390,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                 ) : (
                   <ul className="mt-4 space-y-2.5">
                     {feedback.phrases.map((p, i) => {
-                      const collected = words.some((w) => w.text === p.text);
+                      const existing = savedPhrases.get(p.text);
                       return (
                         <li
                           key={i}
@@ -351,18 +400,17 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                             <InteractiveEnglishText text={p.text} />
                           </span>
                           <span className="text-xs text-muted">{p.note}</span>
-                          <button
+                          {existing === null ? (
+                            <Link className="ui-link text-xs print:hidden" to="/words">在生词本管理</Link>
+                          ) : <button
                             type="button"
                             title={
-                              collected ? "再次点击取消收藏" : "收藏到生词本"
+                              existing ? "再次点击取消收藏" : "收藏到生词本"
                             }
                             onClick={() => {
                               if (generation !== getAuthGeneration()) return;
-                              const existing = words.find(
-                                (w) => w.text === p.text,
-                              );
                               if (existing) {
-                                removeWord(existing.id);
+                                removeWord(existing);
                                 return;
                               }
                               collect({
@@ -374,8 +422,8 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                             }}
                             className="text-[0.66rem] font-bold uppercase tracking-wide text-coral-deep print:hidden"
                           >
-                            {collected ? "已收藏 ✓" : "+ 收藏"}
-                          </button>
+                            {existing ? "已收藏 ✓" : "+ 收藏"}
+                          </button>}
                         </li>
                       );
                     })}
@@ -401,21 +449,11 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
             </div>
 
             <div className="mt-7 flex flex-wrap justify-center gap-3 print:hidden">
-              <Link to={`/prepare/${scenarioId}`}>
-                <Button size="lg">
-                  <RotateCcw className="h-5 w-5" /> 再来一局
-                </Button>
-              </Link>
-              <Link to="/progress">
-                <Button size="lg" variant="soft">
-                  查看进度
-                </Button>
-              </Link>
-              <Link to="/">
-                <Button size="lg" variant="ghost">
-                  回首页
-                </Button>
-              </Link>
+              <Button size="lg" onClick={practiceAgain}>
+                <RotateCcw className="h-5 w-5" /> {isCustom && !customScene ? "新建场景" : "再来一局"}
+              </Button>
+              <Link to="/progress" className="ui-secondary">查看进度</Link>
+              <Link to="/" className="ui-link px-3">回首页</Link>
             </div>
           </>
         )}

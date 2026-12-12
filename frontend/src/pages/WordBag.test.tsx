@@ -1,10 +1,12 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 import WordBag from "./WordBag";
 import { ApiError, checkWordTranslation, prepareWordTranslation, type Word } from "../lib/api";
 import { useWords } from "../store/words";
+import { getClientId, rotateClientId } from "../lib/clientId";
+import { clearToken, setToken } from "../lib/authToken";
 vi.mock("../lib/speech", () => ({ speakText: vi.fn() }));
 vi.mock("../lib/api", async importOriginal => ({
   ...await importOriginal<typeof import("../lib/api")>(),
@@ -41,6 +43,9 @@ async function deferAndMarkForgotten(user: ReturnType<typeof userEvent.setup>) {
 }
 
 beforeEach(() => {
+  clearToken();
+  localStorage.clear();
+  rotateClientId();
   collect.mockReset();
   review.mockReset();
   vi.mocked(checkWordTranslation).mockReset();
@@ -71,6 +76,248 @@ it("allows the first word to be added to an empty bag", async () => {
     "recommend{Enter}",
   );
   expect(collect).toHaveBeenCalledWith({ text: "recommend", kind: "word", defer_definition: true }, expect.any(Function));
+});
+
+const sampleWord: Word = { id: 1, text: "carry-on", meaning: "随身行李", example: "", topic: "出差",
+  scenario_id: "airport", kind: "word", mastered: false, created_at: last_reviewed };
+
+it("searches English, meanings, topics and original sources within the selected type and study queue", async () => {
+  const user = userEvent.setup();
+  useWords.setState({ words: [sampleWord, { ...sampleWord, id: 2, text: "Can I check in?", kind: "sentence",
+    meaning: "我能办理值机吗？" }, { ...sampleWord, id: 3, text: "daily", meaning: "每天", topic: "日常",
+    scenario_id: "", source: { key: "daily" } }] });
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  const field = screen.getByRole("searchbox", { name: "搜索收藏" });
+  await pickKind(user, "单词与短语");
+  for (const value of [" ＣARRY-on ", "随身", "机场值机", "出差"]) {
+    fireEvent.change(field, { target: { value } });
+    expect(screen.getByText("carry-on")).toBeVisible();
+    expect(screen.queryByText("daily")).not.toBeInTheDocument();
+    expect(screen.queryByText("Can I check in?")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "学习新收藏 1" })).toBeEnabled();
+  }
+  fireEvent.change(field, { target: { value: "每日金句" } });
+  expect(screen.getByText("daily")).toBeVisible();
+  expect(screen.queryByText("carry-on")).not.toBeInTheDocument();
+  await pickTopic(user, "出差");
+  expect(screen.getByRole("button", { name: "学习新收藏 0" })).toBeDisabled();
+  expect(screen.getByText(/没有匹配的收藏/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "清空搜索" }));
+  expect(field).toHaveFocus();
+  expect(screen.getByText("carry-on")).toBeVisible();
+  expect(screen.queryByText("daily")).not.toBeInTheDocument();
+});
+
+it("bounds large list rendering while preserving the entire queue and locating an off-page duplicate", async () => {
+  const user = userEvent.setup();
+  const words = Array.from({ length: 1200 }, (_, index) => ({ ...sampleWord, id: index + 1, text: "entry " + (index + 1) }));
+  useWords.setState({ words });
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  const library = within(screen.getByRole("region", { name: /全部收藏/ }));
+  expect(library.getAllByRole("listitem").length).toBeLessThan(100);
+  expect(screen.getByRole("button", { name: "学习新收藏 1200" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  expect(screen.queryByText("entry 1")).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("添加表达"), "entry 1200{Enter}");
+  await user.click(screen.getByRole("button", { name: "查看收藏" }));
+  expect(screen.getByRole("button", { name: /^entry 1200/ })).toHaveFocus();
+  expect(library.getAllByRole("listitem").length).toBeLessThan(100);
+  fireEvent.change(screen.getByRole("searchbox", { name: "搜索收藏" }), { target: { value: "entry 400" } });
+  expect(screen.getByText("entry 400")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "下一页" })).not.toBeInTheDocument();
+});
+
+it.each([["learn", 5], ["review", 8]] as const)("opens the requested %s batch once after loading from Home", async (study, size) => {
+  const user = userEvent.setup();
+  useWords.setState({ words: [], fetchedOnce: false });
+  render(<MemoryRouter initialEntries={[{ pathname: "/words", search: `?study=${study}&size=${size}`, hash: "#wordbag-review" }]}>
+    <WordBag />
+  </MemoryRouter>);
+  const words = Array.from({ length: 16 }, (_, index) => ({
+    ...sampleWord, id: index + 1, text: "entry " + (index + 1), ...(study === "review" ? { last_reviewed } : {}),
+  }));
+  act(() => useWords.setState({ words, fetchedOnce: true }));
+  expect(await screen.findByText(`第 1 / ${size} 条`)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "返回列表" }));
+  expect(screen.getByRole("heading", { name: /把好表达/ })).toHaveFocus();
+  expect(screen.queryByText(`第 1 / ${size} 条`)).not.toBeInTheDocument();
+});
+
+it("keeps an empty Home review shortcut on the list instead of opening an early review", () => {
+  useWords.setState({ words: [{ ...sampleWord, last_reviewed, familiarity: "familiar", due_at: "2099-12-31" }] });
+  render(<MemoryRouter initialEntries={["/words?study=review&size=8#wordbag-review"]}><WordBag /></MemoryRouter>);
+  expect(screen.getByRole("button", { name: "复习到期表达 0" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "提前复习 1" })).toBeEnabled();
+});
+
+it("waits for a fresh library before consuming a Home shortcut on a warm cache", async () => {
+  const ensureLoaded = vi.fn((force?: boolean) => {
+    if (force) useWords.setState({ refreshing: true });
+  });
+  useWords.setState({ words: [{ ...sampleWord, text: "outdated" }], ensureLoaded });
+  render(<MemoryRouter initialEntries={["/words?study=learn&size=5"]}><WordBag /></MemoryRouter>);
+  expect(ensureLoaded).toHaveBeenCalledWith(true);
+  expect(screen.queryByText("试着回忆")).not.toBeInTheDocument();
+  act(() => useWords.setState({ words: [{ ...sampleWord, text: "updated" }], refreshing: false }));
+  expect(await screen.findByRole("heading", { name: "updated" })).toBeVisible();
+});
+
+it("keeps a Home shortcut's second attempt when returning through browser history", async () => {
+  const user = userEvent.setup();
+  useWords.setState({ words: [sampleWord] });
+  function HistoryControls() {
+    const navigate = useNavigate();
+    const { search, hash } = useLocation();
+    return <><button onClick={() => navigate(-1)}>后退</button><output>{search}{hash}</output></>;
+  }
+  render(<MemoryRouter initialEntries={["/", "/words?study=learn&size=5&from=home#wordbag-review"]}>
+    <HistoryControls />
+    <Routes><Route path="/" element={<h1>首页</h1>} /><Route path="/words" element={<WordBag />} /></Routes>
+  </MemoryRouter>);
+  await user.click(await screen.findByRole("button", { name: "试着回忆" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("link", { name: "首页" }));
+  await user.click(screen.getByRole("button", { name: "后退" }));
+
+  await user.click(screen.getByRole("button", { name: /继续上次学习/ }));
+  expect(screen.getByText(/第 2 次作答/)).toBeVisible();
+  expect(screen.getByText("?from=home#wordbag-review")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "后退" }));
+  expect(screen.getByRole("heading", { name: "首页" })).toBeVisible();
+});
+
+it.each(["learn", "review"])("resumes the unfinished %s card from Home without revealing it or resetting the attempt", async study => {
+  const user = userEvent.setup();
+  const word = study === "learn" ? sampleWord : { ...sampleWord, last_reviewed };
+  useWords.setState({ words: [word] });
+  const shortcut = <MemoryRouter initialEntries={["/words?study=" + study]}><WordBag /></MemoryRouter>;
+  const first = render(shortcut);
+  if (study === "learn") await user.click(screen.getByRole("button", { name: "试着回忆" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  first.unmount();
+  render(shortcut);
+  expect(screen.getByText(/第 2 次作答/)).toBeVisible();
+  expect(screen.queryByText(word.text)).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("输入英文"), "carry-on{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为模糊" }));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String),
+    study === "learn" ? "learn_confirm" : "due", "second");
+});
+
+it("keeps the learner's bookmark while reviewing and ignores cards rescheduled before returning from Home", async () => {
+  const user = userEvent.setup();
+  const due = { ...sampleWord, id: 2, text: "ticket", meaning: "票", last_reviewed };
+  useWords.setState({ words: [sampleWord, due] });
+  const start = (study: string) => render(<MemoryRouter initialEntries={["/words?study=" + study]}><WordBag /></MemoryRouter>);
+  const learn = start("learn");
+  await user.click(screen.getByRole("button", { name: "试着回忆" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  learn.unmount();
+  const reviewing = start("review");
+  expect(screen.getByText("票")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "返回列表" }));
+  expect(screen.getByRole("button", { name: /继续上次学习/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /继续上次复习/ })).toBeVisible();
+  reviewing.unmount();
+  useWords.setState({ words: [sampleWord, { ...due, due_at: "2099-12-31" }] });
+  const changed = start("review");
+  expect(screen.getByRole("button", { name: "复习到期表达 0" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /继续上次复习/ })).not.toBeInTheDocument();
+  changed.unmount();
+  start("learn");
+  expect(screen.getByText(/第 2 次作答/)).toBeVisible();
+  expect(screen.getByText(sampleWord.meaning)).toBeVisible();
+});
+
+it("honors the original single guest bookmark from Home without adopting it in an account", async () => {
+  const user = userEvent.setup();
+  const shortcut = <MemoryRouter initialEntries={["/words?study=learn&size=5"]}><WordBag /></MemoryRouter>;
+  useWords.setState({ words: [sampleWord] });
+  localStorage.setItem("spoken-word-study-v1:guest:" + getClientId(), JSON.stringify({
+    id: "original", kind: "learn", mode: "translate", cards: [{ id: 1, created_at: last_reviewed }], secondTry: true,
+  }));
+  setToken(`header.${btoa(JSON.stringify({ sub: "1", ver: "2" }))}.signature`);
+  const account = render(shortcut);
+  expect(screen.getByRole("heading", { name: sampleWord.text })).toBeVisible();
+  account.unmount();
+  clearToken();
+  render(shortcut);
+  expect(screen.getByText(/第 2 次作答/)).toBeVisible();
+  await user.type(screen.getByLabelText("输入英文"), "carry-on{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  await user.click(screen.getByRole("button", { name: "返回列表" }));
+  expect(screen.queryByRole("button", { name: /继续上次学习/ })).not.toBeInTheDocument();
+});
+
+it("continues from the next unseen entry when a batch contains skipped learning cards", async () => {
+  const user = userEvent.setup();
+  useWords.setState({ words: Array.from({ length: 7 }, (_, i) => ({ ...sampleWord, id: i + 1, text: "term " + (i + 1) })) });
+  render(<MemoryRouter><WordBag /></MemoryRouter>);
+  await user.selectOptions(screen.getByLabelText("每组条数"), "5");
+  await pickMode(user, "flip");
+  await user.click(screen.getByRole("button", { name: "学习新收藏 7" }));
+  for (let i = 1; i <= 5; i++) {
+    expect(screen.getByRole("heading", { name: "term " + i })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "试着回忆" }));
+    await user.click(screen.getByRole("button", { name: "跳过这条" }));
+  }
+  await user.click(screen.getByRole("button", { name: /继续下一组.*2/ }));
+  expect(screen.getByText("第 1 / 2 条")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "term 6" })).toBeVisible();
+  expect(review).not.toHaveBeenCalled();
+});
+
+it("resumes the same account's unanswered cards without repeating a pending rating or adopting a recycled id", async () => {
+  const user = userEvent.setup();
+  const owner = `header.${btoa(JSON.stringify({ sub: "1", ver: "1" }))}.signature`;
+  setToken(owner);
+  const words = [sampleWord, { ...sampleWord, id: 2, text: "replaced" }, { ...sampleWord, id: 3, text: "last item" }];
+  useWords.setState({ words });
+  let complete!: () => void;
+  review.mockReturnValueOnce(new Promise<void>(resolve => { complete = resolve; }));
+  const view = <MemoryRouter><WordBag /></MemoryRouter>;
+  const start = render(view);
+  await user.click(screen.getByRole("button", { name: "学习新收藏 3" }));
+  await user.click(screen.getByRole("button", { name: "试着回忆" }));
+  await user.type(screen.getByLabelText("输入英文"), "carry-on{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  start.unmount();
+  setToken(`header.${btoa(JSON.stringify({ sub: "1", ver: "2" }))}.signature`);
+  const other = render(view);
+  expect(screen.queryByRole("button", { name: /继续上次/ })).not.toBeInTheDocument();
+  other.unmount();
+  setToken(owner);
+  useWords.setState({ words: [sampleWord, { ...words[1], created_at: "2026-12-01" }, words[2]] });
+  render(view);
+  await user.click(screen.getByRole("button", { name: /继续上次.*1/ }));
+  expect(screen.getByRole("heading", { name: "last item" })).toBeVisible();
+  await act(async () => complete());
+  expect(review).toHaveBeenCalledOnce();
+});
+
+it("keeps the second attempt on resume while browser storage is full and clears it after grading", async () => {
+  const user = userEvent.setup();
+  useWords.setState({ words: [sampleWord] });
+  const view = <MemoryRouter><WordBag /></MemoryRouter>;
+  const denied = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+  try {
+    const start = render(view);
+    await user.click(screen.getByRole("button", { name: "学习新收藏 1" }));
+    expect(screen.getByText(/本地存储受限/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "试着回忆" }));
+    await user.click(screen.getByRole("button", { name: "想不起来" }));
+    start.unmount();
+    render(view);
+    await user.click(screen.getByRole("button", { name: /继续上次/ }));
+    expect(screen.getByText(/第 2 次作答/)).toBeVisible();
+    expect(screen.queryByText(sampleWord.text)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("输入英文"), "carry-on{Enter}");
+    await user.click(screen.getByRole("button", { name: "标记为模糊" }));
+    await user.click(screen.getByRole("button", { name: "返回列表" }));
+    expect(screen.queryByRole("button", { name: /继续上次/ })).not.toBeInTheDocument();
+    expect(review).toHaveBeenCalledExactlyOnceWith(sampleWord, "uncertain", expect.any(String), "learn_confirm", "second");
+  } finally { denied.mockRestore(); }
 });
 
 it("suspends pending learning while an expression is marked mastered", async () => {
@@ -275,7 +522,7 @@ it.each([
   }
   expect(review).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: `标记为${label}` }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, choice, expect.any(String), "learn_confirm");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, choice, expect.any(String), "learn_confirm", choice === false ? "missed" : "first");
   await user.click(screen.getByRole("button", { name: "下一条" }));
   await user.click(screen.getByRole("button", { name: "回到列表" }));
   expect(screen.getByRole("button", { name: "学习新收藏 1" })).toBeEnabled();
@@ -287,7 +534,7 @@ it.each([
   await user.click(screen.getByRole("button", { name: "试着回忆" }));
   await user.type(screen.getByLabelText("输入英文"), "layover{Enter}");
   await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
-  expect(review).toHaveBeenNthCalledWith(2, pending, true, expect.any(String), "learn_confirm");
+  expect(review).toHaveBeenNthCalledWith(2, pending, true, expect.any(String), "learn_confirm", "first");
   await user.click(screen.getByRole("button", { name: "下一条" }));
   await user.click(screen.getByRole("button", { name: "回到列表" }));
   expect(screen.getByRole("button", { name: "学习新收藏 0" })).toBeDisabled();
@@ -557,7 +804,8 @@ it("retries the same forgotten rating without scheduling the group-end practice"
   await user.click(screen.getByRole("button",{name:"下一条"}));
   expect(screen.getByText("复习完成！")).toBeVisible();
   expect(rated()).toEqual([[1,false],[1,false],[1,false]]);
-  expect(screen.getByText("记得 0 · 待加强 1")).toBeVisible();
+  expect(screen.getByText("未答对 1")).toBeVisible();
+  expect(screen.getByRole("button", { name: /再练待加强.*1/ })).toBeEnabled();
 });
 
 it("lets the learner select a saved topic, translate its sentence, and save uncertain", async () => {
@@ -633,7 +881,7 @@ it("teaches a single forgotten expression and defers it to its saved review date
   expect(screen.getByText("复习完成！")).toBeVisible();
   expect(await screen.findByText(/下次复习.*2099/)).toBeVisible();
   expect(rated()).toEqual([[1, false]]);
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, false, expect.any(String), "due");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, false, expect.any(String), "due", "missed");
   await user.click(screen.getByRole("button", { name: "回到列表" }));
   expect(screen.queryByRole("button", { name: /提前复习/ })).not.toBeInTheDocument();
 });
@@ -647,7 +895,7 @@ it("sends the early review context when a future expression is recalled", async 
   await user.click(screen.getByRole("button", { name: "提前复习 1" }));
   await user.type(screen.getByLabelText("输入英文"), "layover{Enter}");
   await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early", "first");
 });
 
 it("makes a previously forgotten expression available when the retry is due", () => {

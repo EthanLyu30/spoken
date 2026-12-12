@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { MAX_INTERVIEW_CHARS } from "../lib/apiContract";
 import {
   ArrowLeft,
   ArrowRight,
@@ -26,8 +27,8 @@ import {
   type InterviewSetSummary,
 } from "../lib/api";
 import { speakText } from "../lib/speech";
-import { getClientId } from "../lib/clientId";
-import { useAuth } from "../store/auth";
+import { subscribeAuthGeneration } from "../lib/authToken";
+import { practiceDraftOwner } from "../lib/practiceDraft";
 import {
   useInterviewSession,
   type InterviewMode,
@@ -35,9 +36,9 @@ import {
 
 const stages = ["聊聊经历", "解释选择", "表达观点", "拓展讨论"];
 export default function Interview() {
-  const account = useAuth((s) => s.user?.id);
-  const owner = account ? "account:" + account : "device:" + getClientId();
+  const owner = useSyncExternalStore(subscribeAuthGeneration, practiceDraftOwner);
   const session = useInterviewSession(owner);
+  const { phase, deck, idx, qPhase, error, interrupted } = session;
   const [mode, setMode] = useState<InterviewMode>("practice");
   const [sets, setSets] = useState<InterviewSetSummary[]>([]);
   const [source, setSource] = useState<InterviewCollection>("inspire");
@@ -47,6 +48,7 @@ export default function Interview() {
   const [attempt, setAttempt] = useState(0);
   const navigate = useNavigate();
   useEffect(() => {
+    if (interrupted || phase !== "intro") return;
     const controller = new AbortController();
     setCatalogueError(false);
     setCatalogueLoading(true);
@@ -59,13 +61,12 @@ export default function Interview() {
         if (!controller.signal.aborted) setCatalogueLoading(false);
       });
     return () => controller.abort();
-  }, [attempt]);
+  }, [attempt, interrupted, phase]);
   const sourceSets = sets.filter((entry) => entry.collection === source);
   const selection = sourceSets.find((entry) => entry.id === selected);
   const canStart = !catalogueLoading && !catalogueError && sourceSets.length > 0;
   const inspireCount = sets.filter((entry) => entry.collection === "inspire").length;
   const etsCount = sets.filter((entry) => entry.collection === "ets").length;
-  const { phase, deck, idx, qPhase, error } = session;
   const active = phase !== "intro" && phase !== "results";
   const reviewLabel = useRef<HTMLLabelElement>(null);
   useEffect(() => {
@@ -85,7 +86,39 @@ export default function Interview() {
         <p className="sr-only" role="status" aria-atomic="true">
           {phase === "quiz" && `第 ${idx + 1} 题，${questionStatus}`}
         </p>
-        {phase === "intro" && (
+        {session.memoryOnly && !session.saved && (
+          <p role="status" className="learning-notice">浏览器未能保存进度，刷新或关闭此页会丢失未完成的回答。</p>
+        )}
+        {phase === "intro" && interrupted && (
+          <section className="interview-start-panel mx-auto mt-8 max-w-xl" aria-labelledby="interview-resume-title">
+            {error && <p role="alert" className="interview-error">{error}</p>}
+            <div className="flex items-center gap-4">
+              <Buddy mood="listening" size={72} />
+              <div>
+                <p className="eyebrow">未完成的访谈</p>
+                <h1 id="interview-resume-title" className="mt-2 text-xl font-bold">
+                  {interrupted.deck.topic} · {interrupted.mode === "practice" ? "练习模式" : "模拟模式"}
+                </h1>
+              </div>
+            </div>
+            <p className="my-5 leading-relaxed">
+              已完成 {interrupted.answers.length} / 4 题。
+              {interrupted.result ? "反馈已经生成，重试保存无需再次评分。"
+                : interrupted.answers.length === 4 ? "回答已经保留，可以继续生成反馈。"
+                : interrupted.review != null ? "继续核对上次的文字回答，也可以重新录音。"
+                : "继续后，点击“开始回答”才会开启麦克风和计时。"}
+            </p>
+            <button type="button" className="ui-button" onClick={() => void session.resume()}>
+              {interrupted.result ? "查看反馈并重试保存" : interrupted.answers.length === 4 ? "继续生成反馈" : "继续访谈"}
+              <ArrowRight size={16} />
+            </button>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted">进度仅保留在此浏览器，录音不会保存。</span>
+              <button type="button" className="ui-secondary" onClick={session.exit}>放弃本次</button>
+            </div>
+          </section>
+        )}
+        {phase === "intro" && !interrupted && (
           <>
             <header className="interview-heading-v2">
               <div>
@@ -252,9 +285,9 @@ export default function Interview() {
         )}
         {active && (
           <header className="interview-run-heading">
-            <button onClick={session.exit} className="ui-secondary">
+            <button onClick={session.pause} className="ui-secondary">
               <ArrowLeft size={15} />
-              退出本次
+              {deck ? "暂停访谈" : "取消开始"}
             </button>
             <span>
               {session.mode === "practice" ? "练习模式" : "模拟模式"}
@@ -353,7 +386,7 @@ export default function Interview() {
                         id="interview-transcript"
                         lang="en"
                         value={session.draft}
-                        maxLength={4000}
+                        maxLength={MAX_INTERVIEW_CHARS}
                         onChange={(e) => session.setDraft(e.target.value)}
                       />
                       <div className="interview-answer-actions">
@@ -405,7 +438,7 @@ export default function Interview() {
                       <p>
                         {session.mode === "practice"
                           ? "准备时间不计时，点击后开始 45 秒录音。"
-                          : "技术问题已暂停模拟，本题不会被当作未作答计分。"}
+                          : "点击“开始回答”恢复模拟，本题会重新计时 45 秒。"}
                       </p>
                       <div className="interview-answer-actions">
                         {session.canRetryRecognition && (

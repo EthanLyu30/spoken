@@ -177,7 +177,7 @@ export function asrTurnBudgetMs(pcm: ArrayBuffer): number {
 export async function transcribeSpeech(
   pcm: ArrayBuffer,
   signal?: AbortSignal,
-  mode: "auto" | "cloud" = "auto",
+  mode: "auto" | "cloud" | "local" = "auto",
   live?: LiveTranscription,
   liveFailure?: AsrFallbackReason,
 ): Promise<string> {
@@ -187,19 +187,17 @@ export async function transcribeSpeech(
   const interactionId = live?.interactionId ?? getInteraction(signal) ?? newInteractionId();
   if (turnSignal) bindInteraction(turnSignal, interactionId);
   const measurement: { engine: "local" | "xfyun" | "unknown"; transport: Transport } = { engine: "unknown", transport: "unknown" };
-  // A live stream wins unless the learner explicitly prepared the local model.
-  // The stream already contains the whole utterance, so there is no replay.
-  const useLive = !!live && !(mode !== "cloud" && isMoonshineTranscriptionReady());
-  if (live && !useLive) live.close();
+  // A recording's route was fixed at speech onset. Only standalone clips
+  // without a route need to consult current model readiness.
   try {
     assertAuthGeneration(generation, turnSignal);
     let text: string;
-    if (useLive && live) {
+    if (live) {
       measurement.engine = "xfyun";
       text = (await live.finish(pcm, turnSignal)).trim();
     } else {
       text = await transcribeSpeechWith(pcm, {
-        isMoonshineReady: () => mode !== "cloud" && isMoonshineTranscriptionReady(),
+        isMoonshineReady: () => mode === "local" || (mode === "auto" && isMoonshineTranscriptionReady()),
         moonshine: async (audio) => {
           measurement.engine = "local";
           measurement.transport = "local";
@@ -221,15 +219,14 @@ export async function transcribeSpeech(
     reportTiming("asr.transcribe", performance.now() - start, {
       engine: measurement.engine,
       interactionId,
-      transport: useLive ? live?.transport ?? "unknown" : measurement.transport,
+      transport: live?.transport ?? measurement.transport,
       ...(text ? { outcome: "ok" } : { outcome: "error", asr_reason: "empty" }),
     });
     return text;
   } catch (error) {
-    if (live && !useLive) live.close();
     reportTiming("asr.transcribe", performance.now() - start, {
       engine: measurement.engine, interactionId,
-      transport: useLive ? live?.transport ?? "unknown" : measurement.transport,
+      transport: live?.transport ?? measurement.transport,
       ...asrFailure(error, turnSignal ?? signal, generation !== getAuthGeneration()),
     });
     throw error;

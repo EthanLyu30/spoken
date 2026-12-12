@@ -43,6 +43,22 @@ beforeEach(() => {
   vi.spyOn(api, "getCoaching").mockResolvedValue({ revision: "empty", examples: [], patterns: [] });
 });
 
+it("paginates older interviews independently from the trends and discards them on account change", async () => {
+  mock.records = Array.from({ length: 100 }, (_, i) => record(101 - i, 4, 5));
+  const reads = vi.spyOn(api, "request").mockResolvedValue([record(1, 3, 5)]);
+  show();
+  fireEvent.click(screen.getByText("查看更早"));
+  expect(await screen.findByText("访谈记录1")).toBeVisible();
+  expect(reads.mock.calls.some(([path]) => path.includes("before_id=2") && path.includes("before_at="))).toBe(true);
+  expect(screen.queryByText("查看更早")).toBeNull();
+  fireEvent.click(screen.getByText("刷新记录"));
+  expect(screen.queryByText("访谈记录1")).toBeNull();
+  fireEvent.click(screen.getByText("查看更早"));
+  expect(await screen.findByText("访谈记录1")).toBeVisible();
+  act(() => useAuth.setState({ user: { id: 12 } as api.AuthUser }));
+  expect(screen.queryByText("访谈记录1")).toBeNull();
+});
+
 it("links a recurring article problem to the airport practice that uses it", () => {
   mock.correctionFocus = [{ category: "articles", sessions: 3, turns: 5, scenario_id: "airport" }];
   show();

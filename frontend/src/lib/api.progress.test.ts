@@ -10,7 +10,7 @@ it("sends a device timezone and invalidates progress after deletion", async () =
   await getStats();
   expect(fetcher.mock.calls[0][1].headers["X-Timezone"]).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const before = progressGeneration();
-  await deleteWord(1);
+  await deleteWord({ id: 1, created_at: "2026-11-25" });
   expect(progressGeneration()).toBe(before + 1);
 });
 it("rejects a response from a previous account", async () => {
@@ -100,7 +100,7 @@ it("accepts an empty 204 response when deleting a word", async () => {
   const fetcher = vi.fn().mockResolvedValue({ ok: true, status: 204, json: async () => { throw new SyntaxError("no body"); } });
   vi.stubGlobal("fetch", fetcher);
   const before = progressGeneration();
-  await expect(deleteWord(9)).resolves.toBeUndefined();
+  await expect(deleteWord({ id: 9, created_at: "2026-11-25" })).resolves.toBeUndefined();
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(progressGeneration()).toBe(before + 1);
 });

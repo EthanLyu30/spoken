@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from "@testing-library/react";
+import { render, screen, waitFor, act, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -8,6 +8,9 @@ vi.mock("../lib/api", () => ({ ...mocks }));
 vi.mock("../lib/call", () => ({ startVoiceCall: mocks.startVoiceCall }));
 vi.mock("../lib/recorder", () => ({ startRecording: mocks.startRecording }));
 vi.mock("../lib/asrStream", () => ({ openAsrStream: mocks.openAsrStream }));
+const moonshine = vi.hoisted(() => vi.fn());
+vi.mock("../lib/localSpeech/runtime", () => ({ isLocalSpeechModelReady: () => true, localSpeechCoordinator: { markError: vi.fn() } }));
+vi.mock("../lib/localSpeech/moonshine", () => ({ transcribeWithMoonshine: moonshine }));
 vi.mock("../lib/speech", () => ({ speakText: mocks.speakText, prepareSpeech: mocks.prepareSpeech, createSpeechQueue: mocks.createSpeechQueue }));
 vi.mock("../components/ChatBubble", async () => {
   const { TurnCorrectionCard } = await import("../components/TurnCorrectionCard");
@@ -19,14 +22,28 @@ vi.mock("../components/Buddy", () => ({ Buddy: () => null }));
 import Conversation from "./Conversation";
 import { bindInteraction, getInteraction } from "../lib/telemetry";
 import type { CallCallbacks } from "../lib/call";
-import { MAX_AUDIO_BYTES } from "../lib/audioLimits";
+import { MAX_AUDIO_BYTES, MAX_RECORDING_MS } from "../lib/audioLimits";
 import { ASR_QUOTA_MESSAGE, AsrQuotaError } from "../lib/asrQuota";
 import { DictionaryProvider } from "../components/dictionary/DictionaryProvider";
 import { useSession } from "../store/session";
 import { useWords } from "../store/words";
-afterEach(() => vi.unstubAllGlobals());
+import { useVoice } from "../store/voice";
+import { useCustomScene } from "../store/custom";
+import { clearToken, getAuthGeneration, setToken } from "../lib/authToken";
+import { selectExpression } from "../lib/sceneExpression";
+import { clearConversationDraft, conversationScope, readConversationDraft, saveConversationDraft } from "../lib/conversationDraft";
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 beforeEach(() => {
   vi.clearAllMocks();
+  clearToken();
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith("spoken-conversation-v1:")) localStorage.removeItem(key);
+  }
+  moonshine.mockReset();
+  useVoice.setState({ engine: "browser" });
   useWords.getState().reset();
   mocks.getWords.mockResolvedValue([]);
   mocks.showCorrectionCards = false;
@@ -39,6 +56,488 @@ beforeEach(() => {
   mocks.request.mockResolvedValue({revision: 0, cues: null});
   mocks.startVoiceCall.mockResolvedValue({ end: vi.fn() });
   mocks.openAsrStream.mockRejectedValue(new Error("live ASR unavailable in test"));
+});
+
+async function openCafe() {
+  const view = render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }} initialEntries={["/practice/cafe"]}>
+    <Routes><Route path="/practice/:scenarioId" element={<Conversation />} /></Routes>
+  </MemoryRouter>);
+  await screen.findByText("Hello");
+  return view;
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+
+function practicePage(path = "/practice/cafe", practiceKey?: string) {
+  const entry = practiceKey ? { pathname: path, state: { practiceKey } } : path;
+  return render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }} initialEntries={[entry]}>
+    <DictionaryProvider><Routes>
+      <Route path="/practice/:scenarioId" element={<Conversation />} />
+      <Route path="/scenes" element={<h1>Scenes</h1>} />
+      <Route path="/report/:id" element={<h1>Report</h1>} />
+    </Routes></DictionaryProvider>
+  </MemoryRouter>);
+}
+
+it("pauses without grading and resumes a confirmed conversation and draft under one practice ID", async () => {
+  mocks.streamChat.mockResolvedValue("Your coffee.");
+  useSession.getState().clear();
+  const expression = "Could I have a coffee?";
+  selectExpression("prep-key", "cafe", null, expression, getAuthGeneration());
+  const first = practicePage("/practice/cafe", "prep-key");
+  await screen.findByText("Hello");
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Coffee." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("Your coffee.");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Thank" } });
+  fireEvent.click(button("暂停练习"));
+  await screen.findByText("Scenes");
+  first.unmount();
+  selectExpression("prep-key", "cafe", null, null, getAuthGeneration());
+  expect(mocks.postFeedback).not.toHaveBeenCalled();
+  expect(mocks.postSession).not.toHaveBeenCalled();
+  const key = Object.keys(localStorage).find(key => key.startsWith("spoken-conversation-v1:"))!;
+  const snapshot = JSON.parse(localStorage.getItem(key)!);
+  expect(snapshot.practiceId).toBeTruthy();
+  expect(snapshot.practiceExpression).toBe(expression);
+  expect(JSON.stringify(snapshot)).not.toMatch(/pcm|signal|interactionId|ArrayBuffer/);
+  const before = mocks.speakText.mock.calls.length;
+  practicePage();
+  expect(screen.queryByText("Your coffee.")).not.toBeInTheDocument();
+  fireEvent.click(button("继续练习"));
+  await screen.findByText("Your coffee.");
+  expect(screen.getByRole("textbox")).toHaveValue("Thank");
+  expect(mocks.postChat).toHaveBeenCalledOnce();
+  expect(mocks.speakText).toHaveBeenCalledTimes(before);
+  expect(mocks.startRecording).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Thank you!" } });
+  mocks.streamChat.mockResolvedValueOnce("Welcome!");
+  fireEvent.click(button("发送"));
+  await screen.findByText("Welcome!");
+  expect(mocks.streamChat.mock.calls.at(-1)![1].map((m: { content: string }) => m.content))
+    .toEqual(["Hello", "Coffee.", "Your coffee.", "Thank you!"]);
+  expect(mocks.streamChat.mock.calls.at(-1)![5]).toBe(expression);
+  fireEvent.click(button("看小结"));
+  await screen.findByText("Report");
+  expect(useSession.getState().practiceId).toBe(snapshot.practiceId);
+  expect(useSession.getState().practiceExpression).toBe(expression);
+  expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+    practiceId: snapshot.practiceId, submitted: "report", messages: useSession.getState().messages,
+  });
+  practicePage();
+  expect(button("继续查看小结")).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+});
+
+it("forks an editable draft from another tab before submitting a divergent transcript", async () => {
+  mocks.streamChat.mockResolvedValue("Your coffee.");
+  const first = practicePage();
+  await screen.findByText("Hello");
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Coffee." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("Your coffee.");
+  fireEvent.click(button("暂停练习"));
+  await screen.findByText("Scenes");
+  first.unmount();
+  const key = Object.keys(localStorage).find(name => name.startsWith("spoken-conversation-v1:"))!;
+  const draft = JSON.parse(localStorage.getItem(key)!);
+  localStorage.setItem(key, JSON.stringify({ ...draft, writer: "other-tab" }));
+  practicePage();
+  fireEvent.click(await screen.findByRole("button", { name: "继续练习" }));
+  await screen.findByText("Your coffee.");
+  fireEvent.click(button("看小结"));
+  await screen.findByText("Report");
+  expect(useSession.getState().practiceId).not.toBe(draft.practiceId);
+});
+
+it("keeps unsent text after automatic saving without replaying an already-counted conversation", async () => {
+  let finishSave!: () => void;
+  mocks.postSession.mockReturnValueOnce(new Promise<void>(resolve => { finishSave = resolve; }));
+  mocks.streamChat.mockResolvedValueOnce("Done.");
+  const first = await openCafe();
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Already sent." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("Done.");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "My next line." } });
+  first.unmount();
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledOnce());
+  const next = practicePage();
+  expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+  await act(async () => finishSave());
+  fireEvent.click(await screen.findByRole("button", { name: "继续练习" }));
+  expect(await screen.findByRole("textbox")).toHaveValue("My next line.");
+  expect(screen.queryByText("Already sent.")).not.toBeInTheDocument();
+  next.unmount();
+  expect(mocks.postSession).toHaveBeenCalledOnce();
+});
+
+it("retries a lost background save with the same transcript and ID before starting fresh", async () => {
+  mocks.postSession.mockRejectedValueOnce(new Error("response lost"));
+  mocks.streamChat.mockResolvedValueOnce("Coffee is ready.");
+  const first = await openCafe();
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "One coffee." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("Coffee is ready.");
+  first.unmount();
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledOnce());
+  const second = practicePage();
+  expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+  const retry = await screen.findByRole("button", { name: "重试保存" });
+  act(() => { retry.click(); retry.click(); });
+  expect(await screen.findByText("Hello")).toBeVisible();
+  expect(screen.queryByText("One coffee.")).not.toBeInTheDocument();
+  expect(mocks.postSession).toHaveBeenCalledTimes(2);
+  expect(mocks.postSession.mock.calls[1]).toEqual(mocks.postSession.mock.calls[0]);
+  expect(mocks.postFeedback).toHaveBeenCalledTimes(2);
+  second.unmount();
+  expect(Object.keys(localStorage).some(key => key.startsWith("spoken-conversation-v1:"))).toBe(false);
+});
+
+it("recovers a failed background submission alongside a parallel editable draft", async () => {
+  mocks.postSession.mockRejectedValueOnce(new Error("offline"));
+  mocks.streamChat.mockResolvedValueOnce("On its way.");
+  const first = await openCafe();
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "A cappuccino." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("On its way.");
+  first.unmount();
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledOnce());
+  saveConversationDraft(conversationScope("cafe", null), {
+    practiceId: "parallel", input: "New draft", inputMode: "text", messages: [], marked: [],
+  });
+  practicePage();
+  fireEvent.click(button("重试保存"));
+  await screen.findByRole("button", { name: "继续练习" });
+  expect(mocks.postSession.mock.calls[1]).toEqual(mocks.postSession.mock.calls[0]);
+  fireEvent.click(button("继续练习"));
+  expect(screen.getByRole("textbox")).toHaveValue("New draft");
+});
+
+it("keeps a confirmed hands-free reply after resuming an unanswered turn and getting a later mic error", async () => {
+  saveConversationDraft(conversationScope("cafe", null), {
+    practiceId: "interrupted", input: "", inputMode: "voice", marked: [],
+    messages: [{ role: "user", content: "A tea." }],
+  });
+  mocks.createSpeechQueue.mockReturnValueOnce({ started: Promise.resolve(), feed: vi.fn(), end: async () => {}, stop: vi.fn() });
+  mocks.streamChat.mockResolvedValueOnce("With pleasure.");
+  practicePage();
+  fireEvent.click(button("继续练习"));
+  expect(button("重试回复")).toBeEnabled();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  const call = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  await act(async () => { await call.reply("With milk.", new ArrayBuffer(2), vi.fn(), new AbortController().signal); });
+  act(() => call.onError("No speech detected"));
+  fireEvent.click(button("结束通话"));
+  expect(screen.getByText("With pleasure.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "重试回复" })).not.toBeInTheDocument();
+});
+
+it("offers only complete turns after pausing during an interrupted reply", async () => {
+  mocks.streamChat.mockImplementationOnce(async (_id, _messages, onText) => {
+    onText("unfinished fragment");
+    return new Promise(() => {});
+  });
+  const first = practicePage();
+  await screen.findByText("Hello");
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "A tea." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("unfinished fragment");
+  fireEvent.click(button("暂停练习"));
+  await screen.findByText("Scenes");
+  first.unmount();
+  practicePage();
+  fireEvent.click(button("继续练习"));
+  expect(await screen.findByText("A tea.")).toBeVisible();
+  expect(screen.queryByText("unfinished fragment")).not.toBeInTheDocument();
+  expect(button("重试回复")).toBeEnabled();
+  expect(mocks.streamChat).toHaveBeenCalledOnce();
+});
+
+it("isolates unsent drafts by account version and full custom scene, and forgets discarded text", async () => {
+  const scene = { title: "Cafe", title_zh: "咖啡馆", partner_role: "Barista", opening_line: "Hello", goal: "Coffee", persona: "Barista" };
+  const token = (ver: string) => "header." + btoa(JSON.stringify({ sub: "123", ver })) + ".signature";
+  setToken(token("one"));
+  useCustomScene.getState().setScene(scene);
+  const first = practicePage("/practice/custom");
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "My private note" } });
+  first.unmount();
+  setToken(token("two"));
+  useCustomScene.getState().setScene(scene);
+  const other = practicePage("/practice/custom");
+  expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+  other.unmount();
+  setToken(token("one"));
+  useCustomScene.getState().setScene({ ...scene, persona: "Chef" });
+  const changed = practicePage("/practice/custom");
+  expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+  changed.unmount();
+  useCustomScene.getState().setScene(scene);
+  const original = practicePage("/practice/custom");
+  fireEvent.click(button("放弃本次"));
+  expect(await screen.findByText("Hello")).toBeVisible();
+  original.unmount();
+  expect(JSON.stringify(localStorage)).not.toContain("My private note");
+  expect(mocks.postSession).not.toHaveBeenCalled();
+});
+
+it("keeps a ready local recording entirely off cloud ASR even if preferences change mid-utterance", async () => {
+  useVoice.setState({ engine: "local" });
+  moonshine.mockResolvedValueOnce("Local coffee.");
+  const clip = new ArrayBuffer(1280);
+  mocks.startRecording.mockResolvedValueOnce({ stop: async () => clip });
+  mocks.streamChat.mockResolvedValue("Coming up.");
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  act(() => {
+    mocks.startRecording.mock.calls[0][0](clip);
+    useVoice.setState({ engine: "browser" });
+  });
+  fireEvent.click(button("结束录音"));
+  expect(await screen.findByText("Local coffee.")).toBeVisible();
+  expect(moonshine).toHaveBeenCalledExactlyOnceWith(clip);
+  expect(mocks.openAsrStream).not.toHaveBeenCalled();
+  expect(mocks.postAsr).not.toHaveBeenCalled();
+  const key = Object.keys(localStorage).find(key => key.startsWith("spoken-conversation-v1:"))!;
+  expect(localStorage.getItem(key)).toContain("Local coffee.");
+  expect(localStorage.getItem(key)).not.toMatch(/pcm|spokenText|interactionId|ArrayBuffer/);
+});
+
+it("uses the complete local clip once on worker failure without opening a provider stream", async () => {
+  useVoice.setState({ engine: "local" });
+  moonshine.mockRejectedValueOnce(new Error("worker crashed"));
+  const clip = new ArrayBuffer(2560);
+  mocks.startRecording.mockResolvedValueOnce({ stop: async () => clip });
+  mocks.postAsr.mockResolvedValueOnce("Recovered coffee.");
+  mocks.streamChat.mockResolvedValue("Coming up.");
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  expect(mocks.postAsr).not.toHaveBeenCalled();
+  fireEvent.click(button("结束录音"));
+  expect(await screen.findByText("Recovered coffee.")).toBeVisible();
+  expect(mocks.openAsrStream).not.toHaveBeenCalled();
+  expect(mocks.postAsr).toHaveBeenCalledOnce();
+  expect(mocks.postAsr.mock.calls[0][0]).toBe(clip);
+});
+
+it("forwards the real recorder's 80 ms tail before finalizing the original cloud route", async () => {
+  const { startRecording } = await vi.importActual<typeof import("../lib/recorder")>("../lib/recorder");
+  mocks.startRecording.mockImplementationOnce(startRecording);
+  const stop = vi.fn();
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop }] }) } });
+  const node = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null as ((event: unknown) => void) | null };
+  vi.stubGlobal("AudioContext", class {
+    sampleRate = 16000;
+    async resume() {}
+    async close() {}
+    createGain() { return { ...node, gain: { value: 1 } }; }
+    createMediaStreamSource() { return node; }
+    createScriptProcessor() { return node; }
+  });
+  const emit = (samples: number) => node.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(samples) } });
+  const stream = { send: vi.fn(), finishUtterance: vi.fn().mockResolvedValue("Full clip."), close: vi.fn() };
+  mocks.openAsrStream.mockResolvedValueOnce(stream);
+  mocks.streamChat.mockResolvedValue("Coming up.");
+  await openCafe();
+  vi.useFakeTimers();
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  emit(16000);
+  act(() => useVoice.setState({ engine: "local" }));
+  fireEvent.click(button("结束录音"));
+  emit(1280);
+  expect(stream.finishUtterance).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(80));
+  expect(stream.send.mock.calls.map(([pcm]) => pcm.byteLength)).toEqual([32000, 2560]);
+  expect(stream.finishUtterance).toHaveBeenCalledOnce();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(moonshine).not.toHaveBeenCalled();
+  expect(mocks.postAsr).not.toHaveBeenCalled();
+});
+
+it.each(["voice", "text"])("locks %s controls during microphone permission and releases a late grant", async mode => {
+  let grant!: (value: { stop: () => Promise<ArrayBuffer> }) => void;
+  const pending = new Promise<{ stop: () => Promise<ArrayBuffer> }>(resolve => { grant = resolve; });
+  mocks.startRecording.mockReturnValue(pending);
+  const view = await openCafe();
+  if (mode === "text") {
+    fireEvent.click(button("文字练习"));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Wait for me" } });
+  }
+  const mic = button("开始录音");
+  act(() => { mic.click(); mic.click(); });
+  expect(mocks.startRecording).toHaveBeenCalledOnce();
+  expect(mic).toBeDisabled();
+  expect(button(mode === "voice" ? "开始语音对话" : "发送")).toBeDisabled();
+  if (mode === "text") fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+  const signal = mocks.startRecording.mock.calls[0][1] as AbortSignal;
+  view.unmount();
+  expect(signal.aborted).toBe(true);
+  const stop = vi.fn().mockResolvedValue(new ArrayBuffer(1280));
+  await act(async () => grant({ stop }));
+  expect(stop).toHaveBeenCalledOnce();
+  expect(mocks.streamChat).not.toHaveBeenCalled();
+  expect(mocks.postAsr).not.toHaveBeenCalled();
+});
+
+it("lets the learner cancel a permission prompt and prevents a late grant from stopping the next capture", async () => {
+  let grant!: (recording: { stop: () => Promise<ArrayBuffer> }) => void;
+  const lateStop = vi.fn().mockResolvedValue(new ArrayBuffer(16));
+  const currentStop = vi.fn().mockResolvedValue(new ArrayBuffer(16));
+  mocks.startRecording.mockReturnValueOnce(new Promise(resolve => { grant = resolve; }))
+    .mockResolvedValueOnce({ stop: currentStop });
+  await openCafe();
+  fireEvent.click(button("开始录音"));
+  expect(mocks.openAsrStream).not.toHaveBeenCalled();
+  fireEvent.click(button("取消连接"));
+  expect(mocks.startRecording.mock.calls[0][1].aborted).toBe(true);
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  await act(async () => grant({ stop: lateStop }));
+  expect(lateStop).toHaveBeenCalledOnce();
+  expect(currentStop).not.toHaveBeenCalled();
+  expect(button("结束录音")).toBeEnabled();
+  expect(mocks.openAsrStream).toHaveBeenCalledOnce();
+  expect(mocks.startRecording.mock.calls[1][1].aborted).toBe(false);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("ignores a queued 180 second deadline after the next recording has started", async () => {
+  mocks.startRecording.mockResolvedValue({ stop: async () => new ArrayBuffer(1280) });
+  mocks.postAsr.mockResolvedValueOnce("");
+  await openCafe();
+  const timer = vi.spyOn(globalThis, "setTimeout");
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  const oldDeadline = timer.mock.calls.find(([, delay]) => delay === MAX_RECORDING_MS)?.[0] as () => void;
+  timer.mockRestore();
+  await act(async () => { fireEvent.click(button("结束录音")); });
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  act(() => oldDeadline());
+  expect(button("结束录音")).toBeEnabled();
+  expect(screen.queryByText(/180秒/)).not.toBeInTheDocument();
+});
+
+it("leaves composing Enter alone, keeps an oversized draft out of history and accepts 2000 Unicode code points", async () => {
+  mocks.streamChat.mockResolvedValue("Just right.");
+  const view = await openCafe();
+  fireEvent.click(button("文字练习"));
+  const input = screen.getByRole("textbox");
+  const valid = "😀".repeat(2000);
+  fireEvent.change(input, { target: { value: "still composing" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(mocks.streamChat).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: valid + "x" } });
+  fireEvent.click(button("发送"));
+  expect(screen.getByRole("alert")).toHaveTextContent("2000");
+  expect(input).toHaveValue(valid + "x");
+  expect(mocks.streamChat).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "看小结" })).not.toBeInTheDocument();
+  fireEvent.change(input, { target: { value: valid } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await screen.findByText("Just right.");
+  view.unmount();
+  const messages = [{ role: "assistant", content: "Hello" }, { role: "user", content: valid }, { role: "assistant", content: "Just right." }];
+  expect(mocks.postFeedback.mock.calls[0][1]).toEqual(messages);
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledWith(expect.objectContaining({ messages })));
+});
+
+it("keeps the complete mixed draft when its separator pushes it over the message limit", async () => {
+  mocks.startRecording.mockResolvedValueOnce({ stop: async () => new ArrayBuffer(1280) });
+  mocks.postAsr.mockResolvedValueOnce("latte");
+  await openCafe();
+  fireEvent.click(button("文字练习"));
+  const prefix = "x".repeat(1995);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: prefix } });
+  await act(async () => { fireEvent.click(button("开始录音")); });
+  await act(async () => { fireEvent.click(button("结束录音")); });
+  expect(screen.getByRole("textbox")).toHaveValue(prefix + " latte");
+  expect(screen.getByRole("alert")).toHaveTextContent("2000");
+  expect(mocks.streamChat).not.toHaveBeenCalled();
+});
+
+it("hands an oversized hands-free transcript back to the learner to edit", async () => {
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  const callbacks = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  const draft = "x".repeat(2001);
+  await act(async () => { await callbacks.reply(draft, new ArrayBuffer(2), vi.fn(), new AbortController().signal); });
+  expect(screen.getByRole("textbox")).toHaveValue(draft);
+  expect(screen.getByRole("alert")).toHaveTextContent("2000");
+  expect(mocks.streamChat).not.toHaveBeenCalled();
+  expect(mocks.createSpeechQueue).not.toHaveBeenCalled();
+});
+
+it.each([422, 429])("shows actionable feedback for HTTP %i without replaying the turn", async status => {
+  mocks.streamChat.mockRejectedValueOnce(Object.assign(new Error("private server detail"), { status }));
+  await openCafe();
+  fireEvent.click(button("文字练习"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "One latte." } });
+  await act(async () => { fireEvent.click(button("发送")); });
+  expect(mocks.postChat).toHaveBeenCalledOnce(); // Scripted opener only
+  expect(screen.getByRole("alert")).toHaveTextContent(status === 429 ? /稍后/ : /修改/);
+  expect(screen.getByRole("textbox")).toHaveValue("One latte.");
+  expect(screen.queryByRole("button", { name: "重试回复" })).not.toBeInTheDocument();
+});
+
+it("restores a rejected request alongside any new text typed while it was pending", async () => {
+  let reject!: () => void;
+  mocks.streamChat.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = () => fail({ status: 422 }); }));
+  const view = await openCafe();
+  fireEvent.click(button("文字练习"));
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "One latte." } });
+  fireEvent.click(button("发送"));
+  fireEvent.change(input, { target: { value: "And cake." } });
+  await act(async () => reject());
+  expect(input).toHaveValue("One latte. And cake.");
+  view.unmount();
+  expect(mocks.postFeedback).not.toHaveBeenCalled();
+});
+
+it("drops corrections for a rejected turn before the next message reuses that index", async () => {
+  mocks.showCorrectionCards = true;
+  let reject!: () => void;
+  mocks.streamChat.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = () => fail({ status: 422 }); }))
+    .mockResolvedValueOnce("Tea coming up.");
+  mocks.postTurnCorrection.mockResolvedValueOnce({
+    original: "I want latte.", natural: false, suggestion: "I want a latte.",
+    issues: [{ kind: "grammar", category: "articles", original: "latte", replacement: "a latte", note: "加冠词。" }],
+    explanation: "单数可数名词前加 a。",
+  });
+  practicePage();
+  await screen.findByText("Hello");
+  fireEvent.click(button("文字练习"));
+  const input = screen.getByRole("textbox", { name: "英文回复" });
+  fireEvent.change(input, { target: { value: "I want latte." } });
+  fireEvent.click(button("发送"));
+  fireEvent.click(button("即时纠错"));
+  const mark = await screen.findByRole("button", { name: "标记复练" });
+  fireEvent.click(mark);
+  expect(mark).toHaveAttribute("aria-pressed", "true");
+  await act(async () => reject());
+  const key = Object.keys(localStorage).find(key => key.startsWith("spoken-conversation-v1:"))!;
+  expect(JSON.parse(localStorage.getItem(key)!).marked).toEqual([]);
+  fireEvent.change(input, { target: { value: "Tea please." } });
+  fireEvent.click(button("发送"));
+  await screen.findByText("Tea coming up.");
+  fireEvent.click(button("看小结"));
+  await screen.findByText("Report");
+  expect(useSession.getState().markedCorrections).toEqual([]);
+});
+
+it("also avoids a duplicate request when a hands-free reply is rate limited", async () => {
+  mocks.createSpeechQueue.mockReturnValue({ started: new Promise(() => {}), stop: vi.fn(), end: vi.fn() });
+  mocks.streamChat.mockRejectedValueOnce(Object.assign(new Error("private server detail"), { status: 429 }));
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  const callbacks = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  await act(async () => { await callbacks.reply("One latte.", new ArrayBuffer(2), vi.fn(), new AbortController().signal); });
+  expect(mocks.postChat).toHaveBeenCalledOnce();
+  expect(screen.getByRole("alert")).toHaveTextContent(/稍后/);
 });
 
 it("offers AI help for the current turn separately from prep and lets the learner save and use a suggestion", async () => {
@@ -246,11 +745,12 @@ it("saves a recommended sentence to the word bag and only marks the chosen artic
   }]);
 });
 
-it.each(["summary", "leaving", "changing owner"] as const)("only keeps a confirmed natural-sentence favorite when %s", async (exit) => {
+it.each(["summary", "leaving", "changing owner", "retrying a failed background save", "discarding in another tab"] as const)(
+  "only keeps a confirmed natural-sentence favorite when %s", async (exit) => {
   const sentence = "I really liked the talk on sales theory in the media.";
   useSession.getState().clear();
   const { setToken } = await import("../lib/authToken");
-  setToken(`favorite-test-${exit}`);
+  setToken(`header.${btoa(JSON.stringify({ sub: "88", ver: exit }))}.signature`);
   mocks.showCorrectionCards = true;
   mocks.streamChat.mockResolvedValueOnce("What did you learn?");
   mocks.postTurnCorrection.mockResolvedValueOnce({ original: sentence, suggestion: sentence, natural: true, issues: [] });
@@ -281,17 +781,43 @@ it.each(["summary", "leaving", "changing owner"] as const)("only keeps a confirm
     mocks.postFeedback.mockRejectedValueOnce(new Error("unable to grade now"));
     view.unmount();
     expect(mocks.postSession).not.toHaveBeenCalled();
+    const scope = conversationScope("cafe", null);
+    const receipt = readConversationDraft(scope)!;
+    expect(receipt).toMatchObject({ submitted: "background", marked: [] });
+    if (exit === "retrying a failed background save") mocks.postSession.mockRejectedValueOnce(new Error("offline"));
+    if (exit === "discarding in another tab") clearConversationDraft(scope, receipt.practiceId);
     if (exit === "changing owner") setToken("favorite-test-other-owner");
     await act(async () => collect());
-    if (exit === "leaving") {
+    if (exit === "retrying a failed background save") {
+      expect(mocks.postSession).toHaveBeenCalledWith(expect.objectContaining({
+        client_session_id: receipt.practiceId, corrections: [favorite],
+      }));
+      expect(readConversationDraft(scope, receipt.practiceId)?.marked).toEqual([favorite]);
+      mocks.postFeedback.mockRejectedValueOnce(new Error("still unable to grade"));
+      practicePage();
+      await user.click(await screen.findByRole("button", { name: "重试保存" }));
+      await screen.findByText("Hello");
+      expect(mocks.postSession.mock.calls[1]).toEqual(mocks.postSession.mock.calls[0]);
+      expect(readConversationDraft(scope, receipt.practiceId)).toBeNull();
+    } else if (exit === "leaving") {
       await waitFor(() => expect(mocks.postSession).toHaveBeenCalledOnce());
       expect(mocks.postSession).toHaveBeenCalledWith(expect.objectContaining({ overall: null, corrections: [favorite] }));
     } else {
       expect(mocks.postSession).not.toHaveBeenCalled();
+      if (exit === "discarding in another tab") expect(readConversationDraft(scope, receipt.practiceId)).toBeNull();
+      else expect(readConversationDraft(scope, receipt.practiceId)?.marked).toEqual([]);
     }
     return;
   }
+  mocks.startRecording.mockResolvedValueOnce({ stop: vi.fn().mockResolvedValue(new ArrayBuffer(16)) });
+  await user.click(button("开始录音"));
+  const recordingSignal = mocks.startRecording.mock.calls[0][1] as AbortSignal;
+  expect(recordingSignal.aborted).toBe(false);
   await user.click(screen.getByRole("button", { name: "看小结" }));
+  expect(recordingSignal.aborted).toBe(true);
+  expect(button("开始录音")).toBeDisabled();
+  expect(button("语音练习")).toBeDisabled();
+  expect(screen.getByRole("textbox", { name: "英文回复" })).toBeDisabled();
   expect(screen.queryByRole("heading", { name: "练习小结" })).not.toBeInTheDocument();
   await act(async () => collect());
   expect(await screen.findByRole("heading", { name: "练习小结" })).toBeVisible();

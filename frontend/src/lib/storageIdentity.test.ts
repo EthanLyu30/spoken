@@ -1,6 +1,6 @@
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
-beforeEach(()=>{vi.resetModules();localStorage.clear();});
-afterEach(()=>{vi.restoreAllMocks();localStorage.clear();});
+beforeEach(()=>{vi.resetModules();localStorage.clear();sessionStorage.clear();});
+afterEach(()=>{vi.restoreAllMocks();localStorage.clear();sessionStorage.clear();});
 it.each(["getItem","setItem"] as const)("keeps a unique stable guest when storage %s fails",async(method)=>{
   vi.spyOn(Storage.prototype,method).mockImplementation(()=>{throw new Error("storage denied");});
   const first=await import("./clientId");
@@ -28,6 +28,66 @@ it("starts a fresh guest after accessible site identity storage is cleared",asyn
   const {getClientId}=await import("./clientId");expect(getClientId()).toBe("previous-device");
   localStorage.removeItem("spoken-client-id");
   const fresh=getClientId();expect(fresh).not.toBe("previous-device");expect(getClientId()).toBe(fresh);
+});
+it("preserves explicit guest history when a failed rotation can only remove the old ID", async () => {
+  localStorage.setItem("spoken-client-id", "guest-with-history");
+  const client = await import("./clientId");
+  const denied = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+  const next = client.rotateClientId();
+  expect(next).not.toBe("guest-with-history");
+  expect(client.browserGuestHistoryIds()).toEqual([next, "guest-with-history"]);
+  denied.mockRestore();
+  expect(client.getClientId()).toBe(next);
+  vi.resetModules();
+  const restored = await import("./clientId");
+  expect(restored.browserGuestHistoryIds()).toEqual([next, "guest-with-history"]);
+  expect(restored.getClientId()).toBe(next);
+});
+
+it("does not recreate intentionally cleared guest history on logout", async () => {
+  const client = await import("./clientId");
+  client.getClientId();
+  localStorage.clear();
+  const next = client.rotateClientId();
+  expect(client.browserGuestHistoryIds()).toEqual([next]);
+});
+
+it("rejects the previous active guest if another tab archived it but could not replace it", async () => {
+  const client = await import("./clientId");
+  const old = client.getClientId();
+  vi.resetModules();
+  const other = await import("./clientId");
+  const write = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+    if (key === "spoken-client-id") throw new Error("quota");
+    write.call(this, key, value);
+  });
+  vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => { throw new Error("restricted"); });
+  other.rotateClientId();
+  expect(client.getClientId()).not.toBe(old);
+  expect(client.browserGuestHistoryIds()).toContain(old);
+});
+
+it("uses the tab's backup after reload when only local storage denies rotation", async () => {
+  localStorage.setItem("spoken-client-id", "retired-visitor");
+  const client = await import("./clientId");
+  const write = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+    if (this === localStorage) throw new Error("quota");
+    write.call(this, key, value);
+  });
+  vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => { throw new Error("restricted"); });
+  client.rotateClientId();
+  vi.resetModules();
+  const reloaded = await import("./clientId");
+  const active = reloaded.getClientId();
+  expect(active).not.toBe("retired-visitor");
+  expect(reloaded.browserGuestHistoryIds()).toEqual([active, "retired-visitor"]);
+  vi.restoreAllMocks();
+  expect(reloaded.getClientId()).toBe(active);
+  sessionStorage.clear();
+  vi.resetModules();
+  expect((await import("./clientId")).browserGuestHistoryIds()).toEqual([active, "retired-visitor"]);
 });
 it("uses the new account token after overwrite failure and none after removal failure",async()=>{
   localStorage.setItem("spoken-token","old-account-token");

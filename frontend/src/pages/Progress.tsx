@@ -21,6 +21,8 @@ import { GrammarStatistics } from "../components/GrammarStatistics";
 import { InterviewResults } from "../components/InterviewResults";
 import { PersonalCoaching } from "../components/PersonalCoaching";
 import { useProgressData } from "../hooks/useProgressData";
+import { useHistoryPages } from "../hooks/useHistoryPages";
+import { StudyOutcomes } from "../components/StudyInsights";
 import { useAuth } from "../store/auth";
 import { getClientId } from "../lib/clientId";
 import { ApiError, getPracticeDetail, request, type InterviewScore, type ProgressSessions } from "../lib/api";
@@ -119,7 +121,8 @@ export default function Progress() {
     forgetHistoryRecord,
   } = data;
   const [filter, setFilter] = useState("all");
-  const [grammarRefresh, setGrammarRefresh] = useState(0);
+  const [refresh, setRefresh] = useState(0);
+  const pages = useHistoryPages(owner, sessions, practice, filter, refresh);
   const sessionsFailed = errors.includes("sessions");
   const practiceFailed = errors.includes("practice");
   const includesSessions = filter === "all" || filter === "session";
@@ -243,7 +246,7 @@ export default function Progress() {
     [latest],
   );
   const history: HistoryItem[] = [
-    ...sessions.map((s) => ({
+    ...pages.sessions.map((s) => ({
       id: s.id,
       kind: "session",
       title: scenarioTitle(s.scenario_id),
@@ -251,7 +254,7 @@ export default function Progress() {
       scale: 100,
       at: s.created_at,
     })),
-    ...practice.map((p) => ({
+    ...pages.practice.map((p) => ({
       id: p.id,
       kind: p.kind,
       title:
@@ -348,7 +351,7 @@ export default function Progress() {
             <h1>把每一次开口，连成进步。</h1>
             <p>看见积累，也找到下一步的方向。</p>
           </div>
-          <button className="ui-secondary" onClick={() => { reload(); setGrammarRefresh((count) => count + 1); }}>
+          <button className="ui-secondary" onClick={() => { reload(); setRefresh((count) => count + 1); }}>
             <RefreshCw size={15} />
             刷新记录
           </button>
@@ -436,7 +439,7 @@ export default function Progress() {
           </div>
           <div className="learning-goal">
             <span>
-              今日目标{" "}
+              今日目标（本地时间）{" "}
               <strong>
                 {today ?? "—"} / {goal}
               </strong>
@@ -452,7 +455,8 @@ export default function Progress() {
             <ArrowRight size={16} />
           </Link>
         </section>
-        <GrammarStatistics key={`grammar:${owner}`} refresh={grammarRefresh} />
+        <StudyOutcomes refresh={refresh} />
+        <GrammarStatistics key={`grammar:${owner}`} refresh={refresh} />
         {(sessions.length > 0 || Boolean(correctionFocus?.length)) && !sessionsFailed && (
           <PersonalCoaching key={`coach:${owner}`} fallback={<RecurringFocus focus={correctionFocus} />} />
         )}
@@ -670,6 +674,8 @@ export default function Progress() {
                 </>
               ) : historyPending ? (
                 <div role="status"><h3>正在找回你的练习记录…</h3></div>
+              ) : pages.more ? (
+                <p>最近的记录中没有这类练习，可以继续查看更早的记录。</p>
               ) : (
                 <>
                   <Buddy size={70} />
@@ -683,6 +689,13 @@ export default function Progress() {
               )}
             </div>
           )}
+          {pages.more && !historyPending && !historyFailed && <div className="my-4 text-center">
+            {pages.status === "error" && <p role="alert">暂时无法读取更早的记录，请重试。</p>}
+            <button type="button" className="ui-secondary" disabled={pages.status === "loading"} onClick={() => void pages.load()}>
+              {pages.status === "loading" ? "读取中…" : "查看更早"}
+            </button>
+          </div>}
+          <p className="mt-3 text-xs leading-relaxed text-muted">保留最近 200 次场景对话和 1,000 次专项练习。含已标记内容的对话会额外保留。</p>
         </section>
         {deletion?.owner === owner && deletion.generation === authGeneration && (
           <HistoryDeleteDialog

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { selectedExpression } from "../lib/sceneExpression";
 import {
   ArrowLeft,
   Loader2,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { getScenario } from "../data/scenarios";
 import { ConversationReferences } from "../components/ConversationReferences";
+import { ConversationResume } from "../components/ConversationResume";
 import { scenarioIcons } from "../lib/icons";
 import { themeFor, type ScenarioTheme } from "../lib/theme";
 import { sceneWordOrigin } from "../lib/wordOrigin";
@@ -25,8 +27,14 @@ import {
   streamChat,
   type ChatMessage,
   type Correction,
+  type CustomScene,
   type TurnCorrectionIssue,
 } from "../lib/api";
+import { chatRejectionMessage } from "../lib/chatStream";
+import {
+  MAX_MESSAGE_CHARS, readConversationDraft, saveConversationDraft, trackConversationSave,
+  type ConversationDraft, type ConversationScope,
+} from "../lib/conversationDraft";
 import {
   appendUserTurn,
   previousPartnerMessage,
@@ -49,22 +57,27 @@ import { useSession } from "../store/session";
 import { useCustomScene } from "../store/custom";
 import { useVoice, type VoiceEngine } from "../store/voice";
 import { SpeechPlaybackStatus } from "../components/SpeechPlaybackStatus";
-import { startRecording, type ActiveRecorder } from "../lib/recorder";
+import { startSpeechRecording, type SpeechRecording } from "../lib/speechRecording";
 import { startVoiceCall, type CallPhase, type VoiceCall } from "../lib/call";
 import { getInteraction, bindInteraction, newInteractionId } from "../lib/telemetry";
 import {
-  createLiveTranscription,
   IncompleteTranscriptionError,
   isMoonshineTranscriptionReady,
   transcribeSpeech,
-  type LiveTranscription,
 } from "../lib/transcribe";
 import { ASR_QUOTA_MESSAGE, isAsrQuotaError } from "../lib/asrQuota";
 import { Buddy, type BuddyMood } from "../components/Buddy";
 import { ChatBubble } from "../components/ChatBubble";
 import { Wordmark } from "../components/Wordmark";
 import { cn } from "../lib/utils";
-import { MAX_AUDIO_BYTES, MAX_RECORDING_MS } from "../lib/audioLimits";
+import { MAX_RECORDING_MS } from "../lib/audioLimits";
+
+type MicPhase = "idle" | "starting" | "recording" | "transcribing";
+interface RecordingOperation {
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout> | null;
+  capture: SpeechRecording | null;
+}
 
 const localOpeners: Record<string, string> = {
   interview:
@@ -85,6 +98,20 @@ function subscribeLayout(update: () => void) {
 }
 
 export default function Conversation() {
+  const { scenarioId } = useParams();
+  const [custom] = useState(() => scenarioId === "custom" ? useCustomScene.getState().scene : null);
+  return (
+    <ConversationResume id={scenarioId ?? ""} custom={custom}>
+      {(scope, restored) => <ConversationSession scope={scope} restored={restored} customScene={custom} />}
+    </ConversationResume>
+  );
+}
+
+function ConversationSession({ scope, restored, customScene }: {
+  scope: ConversationScope;
+  restored: ConversationDraft | null;
+  customScene: CustomScene | null;
+}) {
   const generation = useRef(getAuthGeneration()).current;
   const chime = useRewardEquipped("cafe-chime");
   const { scenarioId } = useParams();
@@ -92,10 +119,12 @@ export default function Conversation() {
   const focusId = search.get("focus");
   const focus = isCorrectionCategory(focusId) ? correctionDrills[focusId] : null;
   const isCustom = scenarioId === "custom";
-  const [customScene] = useState(() => isCustom ? useCustomScene.getState().scene : null);
   const scenario =
     scenarioId && !isCustom ? getScenario(scenarioId) : undefined;
   const id = isCustom ? "custom" : (scenario?.id ?? "");
+  const location = useLocation();
+  const [practiceExpression] = useState(() => restored ? restored.practiceExpression
+    : selectedExpression(location.state?.practiceKey, id, customScene));
   const t = {
     ...themeFor(id),
     base: "var(--coral)",
@@ -113,27 +142,29 @@ export default function Conversation() {
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [turnMeta, setTurnMeta] = useState<UserTurnMetaMap>({});
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(restored?.input ?? "");
+  const [memoryOnly, setMemoryOnly] = useState(false);
   const replyInput = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(false); // awaiting Pip's reply (text)
   const [streaming, setStreaming] = useState(false); // reply is streaming in
   const [booting, setBooting] = useState(true); // fetching the opener
   const [error, setError] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
+  const [micPhase, setMicPhase] = useState<MicPhase>("idle");
   const [callPhase, setCallPhase] = useState<CallPhase | null>(null);
   const [liveCaption, setLiveCaption] = useState(""); // streaming ASR preview while speaking
   const sidebar = useSyncExternalStore(subscribeLayout, hasSidebar, () => false);
-  const [markedCorrections, setMarkedCorrections] = useState<Correction[]>([]);
-  const marksRef = useRef<Correction[]>([]);
+  const [markedCorrections, setMarkedCorrections] = useState<Correction[]>(restored?.marked ?? []);
+  const marksRef = useRef<Correction[]>(markedCorrections);
   const favoriteWrites = useRef(new Set<Promise<void>>());
   const waitingForFavorites = useRef(false);
   const [savingFavorites, setSavingFavorites] = useState(false);
 
   const [canRetry, setCanRetry] = useState(false);
   const [callStarting, setCallStarting] = useState(false);
-  const [inputMode, setInputMode] = useState<"voice" | "text">("voice");
+  const [inputMode, setInputMode] = useState<"voice" | "text">(restored?.input ? "text" : restored?.inputMode ?? "voice");
+  const composer = useRef({ input, inputMode });
+  composer.current = { input, inputMode };
   const [showVoiceSettings, setShowVoiceSettings] = useState(false);
   const voiceEngine = useVoice((state) => state.engine);
   const setVoiceEngine = useVoice((state) => state.setEngine);
@@ -148,25 +179,18 @@ export default function Conversation() {
   // activation, and browsers can reject speechSynthesis with `not-allowed`.
   // Replies become auto-speakable after a learner action (send/record/call).
   const autoSpeakAllowedRef = useRef(false);
-  const recorderRef = useRef<ActiveRecorder | null>(null);
-  const recordingLiveRef = useRef<LiveTranscription | null>(null);
-  const recordingOperationRef = useRef<{
-    controller: AbortController;
-    timer: ReturnType<typeof setTimeout> | null;
-    bytes: number;
-    limited: boolean;
-  } | null>(null);
+  const recordingOperationRef = useRef<RecordingOperation | null>(null);
   const callRef = useRef<VoiceCall | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   const partialReply = useRef<number | null>(null);
   const activeVoiceReply = useRef<AbortSignal | null>(null);
   const turnMetaRef = useRef<UserTurnMetaMap>(turnMeta);
-  const goingToReportRef = useRef(false); // true when leaving via 看小结 (report saves)
-  const practiceIdRef = useRef(createPracticeId());
+  const leaving = useRef(false); // explicit pause or completion bypasses automatic grading
+  const practiceIdRef = useRef(restored?.practiceId ?? createPracticeId());
+  const lastDraft = useRef<ConversationDraft | null>(null);
   const requestControllerRef = useRef<AbortController | null>(null);
-  const transcriptionControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
-  const callAttemptRef = useRef(0);
+  const callAttemptRef = useRef<AbortController | null>(null);
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
 
@@ -174,15 +198,28 @@ export default function Conversation() {
   const setSession = useSession((s) => s.setSession);
   const hasUserTurn = messages.some((m) => m.role === "user");
   const inCall = callPhase !== null;
+  const recording = micPhase === "recording";
+  const transcribing = micPhase === "transcribing";
+  const connecting = callStarting || micPhase === "starting";
+  const micBusy = savingFavorites || callStarting || micPhase !== "idle";
   const isCurrent = () => mountedRef.current && generation === getAuthGeneration();
+  const canInteract = () => isCurrent() && !waitingForFavorites.current && !leaving.current;
 
   function cancelRecordingOperation() {
     const operation = recordingOperationRef.current;
+    if (!operation) return;
     recordingOperationRef.current = null;
-    recordingLiveRef.current?.close();
-    recordingLiveRef.current = null;
-    if (operation?.timer) clearTimeout(operation.timer);
-    operation?.controller.abort();
+    if (operation.timer !== null) clearTimeout(operation.timer);
+    operation.controller.abort();
+    operation.capture?.live?.close();
+  }
+
+  function cancelCall(reason?: "user") {
+    const attempt = callAttemptRef.current;
+    callAttemptRef.current = null;
+    callRef.current?.end(reason);
+    callRef.current = null;
+    attempt?.abort();
   }
 
   useEffect(() => {
@@ -193,23 +230,64 @@ export default function Conversation() {
     turnMetaRef.current = turnMeta;
   }, [turnMeta]);
 
-  async function finish() {
-    if (!id || goingToReportRef.current || waitingForFavorites.current || !isCurrent()) return;
+  function checkpoint() {
+    // A pause may have waited for a pending favorite while the learner typed.
+    const { input, inputMode } = composer.current;
+    const confirmed = transcriptForSave();
+    const transcript = confirmed.some(message => message.role === "user") ? confirmed : [];
+    const previous = lastDraft.current;
+    // Ignore streaming deltas. Only the confirmed reply belongs to a draft.
+    if (previous && previous.messages.length === transcript.length &&
+        previous.messages.at(-1) === transcript.at(-1) && previous.marked === marksRef.current &&
+        previous.input === input && previous.inputMode === inputMode) return;
+    const draft = {
+      practiceId: practiceIdRef.current, messages: transcript, marked: marksRef.current, input, inputMode, practiceExpression,
+    };
+    lastDraft.current = draft;
+    const saved = saveConversationDraft(scope, draft);
+    setMemoryOnly(!saved && Boolean(input || transcript.length));
+  }
+
+  useEffect(() => {
+    if (!booting && !leaving.current && isCurrent()) checkpoint();
+    // All persisted state is listed here. Audio and in-flight replies stay in memory.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [booting, messages, markedCorrections, input, inputMode, practiceExpression]);
+
+  async function finish(pause = false) {
+    if (!id || !canInteract()) return;
+    waitingForFavorites.current = true;
+    autoSpeakAllowedRef.current = false;
+    cancelRecordingOperation();
+    cancelCall();
+    requestControllerRef.current?.abort();
+    replyPreparationRef.current?.preparation?.dispose();
+    callPreparationRef.current?.dispose();
+    callQueueRef.current?.stop();
+    speakingRef.current?.stop();
+    setCallStarting(false);
+    setCallPhase(null);
+    setMicPhase("idle");
     if (favoriteWrites.current.size) {
-      waitingForFavorites.current = true;
       setSavingFavorites(true);
       while (favoriteWrites.current.size && isCurrent()) await Promise.all(favoriteWrites.current);
-      waitingForFavorites.current = false;
       if (mountedRef.current) setSavingFavorites(false);
       if (!isCurrent()) return;
     }
-    goingToReportRef.current = true; // the report page will save this session
-    callRef.current?.end();
-    requestControllerRef.current?.abort();
-    callQueueRef.current?.stop();
-    speakingRef.current?.stop();
+    leaving.current = true;
+    waitingForFavorites.current = false;
+    if (pause) {
+      checkpoint();
+      navigate("/scenes");
+      return;
+    }
+    // Keep an immutable report handoff until the server confirms this receipt.
+    saveConversationDraft(scope, {
+      practiceId: practiceIdRef.current, messages: transcriptForSave(), marked: marksRef.current,
+      input: "", inputMode: composer.current.inputMode, practiceExpression, submitted: "report",
+    });
     if (chime && !muted && messages.some(message => message.role === "user")) void playCafeChime();
-    setSession(id, transcriptForSave(), practiceIdRef.current, marksRef.current, customScene);
+    setSession(id, transcriptForSave(), practiceIdRef.current, marksRef.current, customScene, practiceExpression);
     navigate(`/report/${practiceIdRef.current}`);
   }
 
@@ -219,6 +297,15 @@ export default function Conversation() {
     setError(null);
     setTurnMeta({});
     turnMetaRef.current = {};
+    if (restored?.messages.length) {
+      setMessages(restored.messages);
+      setBooting(false);
+      if (restored.messages.at(-1)?.role === "user") {
+        setCanRetry(true);
+        setError("上次回复未完成，可以重试或继续对话。");
+      }
+      return;
+    }
     // Custom scenes carry their opener with them — no catalogue / model call.
     if (isCustom) {
       if (!customScene) {
@@ -238,7 +325,8 @@ export default function Conversation() {
     // Show a usable opener immediately. The server opener is scripted, but the
     // first paint should not wait for an HTTP round trip before the learner can
     // see (and, once the request settles, start) the conversation.
-    setMessages([{ role: "assistant", content: fallbackOpener }]);
+    messagesRef.current = [{ role: "assistant", content: fallbackOpener }];
+    setMessages(messagesRef.current);
     setBooting(false);
     postChat(id, [], ctrl.signal)
       .then((r) => {
@@ -293,9 +381,8 @@ export default function Conversation() {
   useEffect(() => {
     mountedRef.current = true;
     const unsubscribeIdentity = subscribeAuthGeneration(() => {
-      callRef.current?.end();
+      cancelCall();
       cancelRecordingOperation();
-      transcriptionControllerRef.current?.abort();
       requestControllerRef.current?.abort();
       replyPreparationRef.current?.preparation?.dispose();
       replyPreparationRef.current = null;
@@ -307,26 +394,29 @@ export default function Conversation() {
     return () => {
       mountedRef.current = false;
       unsubscribeIdentity();
-      transcriptionControllerRef.current?.abort();
-      callAttemptRef.current += 1;
+      cancelCall();
       requestControllerRef.current?.abort();
       replyPreparationRef.current?.preparation?.dispose();
       replyPreparationRef.current = null;
       speakingRef.current?.stop();
       callQueueRef.current?.stop();
       cancelRecordingOperation();
-      recorderRef.current?.stop().catch(() => undefined);
-      callRef.current?.end();
       turnMetaRef.current = {};
-      if (!goingToReportRef.current && id && generation === getAuthGeneration()) {
+      if (!leaving.current && id && generation === getAuthGeneration()) {
         const msgs = transcriptForSave();
         if (msgs.some((m) => m.role === "user")) {
           const custom = isCustom ? (customScene ?? undefined) : undefined;
           const grade = postFeedback(id, msgs, undefined, custom).catch(() => undefined);
-          Promise.all([grade, ...pendingFavorites])
-            .then(([feedback]) => feedback ? includeMarkedCorrections(feedback, marksRef.current) : unscoredSession(marksRef.current))
-            .then((result) => persistSessionOnce(id, msgs, result, practiceId, generation, custom))
-            .catch(() => undefined);
+          const request = Promise.all([grade, ...pendingFavorites]).then(([feedback]) => {
+            if (generation !== getAuthGeneration()) return;
+            // Another tab may already have saved or discarded this receipt.
+            if (scope && readConversationDraft(scope, practiceId)?.submitted !== "background") return;
+            const result = feedback ? includeMarkedCorrections(feedback, marksRef.current) : unscoredSession(marksRef.current);
+            return persistSessionOnce(id, msgs, result, practiceId, generation, custom);
+          });
+          void trackConversationSave(scope, {
+            practiceId, messages: msgs, marked: marksRef.current, ...composer.current, practiceExpression,
+          }, generation, request);
         }
       }
     };
@@ -335,7 +425,7 @@ export default function Conversation() {
 
   // Play a line of Pip's speech; resolves when playback finishes.
   function playTts(text: string, context?: SpeechContext): Promise<void> {
-    if (!isCurrent()) return Promise.resolve();
+    if (!canInteract()) return Promise.resolve();
     speakingRef.current?.stop();
     const s = speakText(text, id, context);
     speakingRef.current = s;
@@ -367,19 +457,52 @@ export default function Conversation() {
     setMessages(next);
   }
 
+  function editDraft(text: string, reason: string, keepNextInput = false) {
+    if (callAttemptRef.current) endCall();
+    setInput(current => keepNextInput && current.trim() ? `${text} ${current}` : text);
+    setInputMode("text");
+    setCanRetry(false);
+    setError(reason);
+  }
+
+  function validTurn(text: string) {
+    // Match the API's Unicode code-point limit, including the space used
+    // between a typed prefix and the recognized sentence.
+    if (Array.from(text).length <= MAX_MESSAGE_CHARS) return true;
+    editDraft(text, `每条消息最多 ${MAX_MESSAGE_CHARS} 个字符，请缩短或分段发送。`);
+    return false;
+  }
+
+  function handleRejection(error: unknown, submitted: ChatMessage[]) {
+    const reason = chatRejectionMessage(error);
+    if (!reason) return false;
+    const index = submitted.length - 1;
+    const meta = { ...turnMetaRef.current };
+    delete meta[index];
+    partialReply.current = null;
+    messagesRef.current = submitted.slice(0, index);
+    turnMetaRef.current = meta;
+    marksRef.current = marksRef.current.filter(mark => mark.turn_index !== index);
+    setMarkedCorrections(marksRef.current);
+    setMessages(messagesRef.current);
+    setTurnMeta(meta);
+    setStreaming(false);
+    editDraft(submitted[index].content, reason, true);
+    return true;
+  }
+
   async function send(
     textArg?: string,
     meta: UserTurnMeta = { source: "typed" },
     retry = false,
     interactionId?: string,
   ) {
-    if (!isCurrent()) return;
-    let lastUser = messagesRef.current.length - 1;
-    while (lastUser >= 0 && messagesRef.current[lastUser].role !== "user")
-      lastUser--;
+    if (!canInteract() || callAttemptRef.current || (recordingOperationRef.current && meta.source === "typed")) return;
+    const last = messagesRef.current.at(-1);
+    if (retry && last?.role !== "user") return;
     const text = (
       retry
-        ? (messagesRef.current[lastUser]?.content ?? "")
+        ? (last?.content ?? "")
         : (textArg ?? input)
     ).trim();
     if (
@@ -388,7 +511,8 @@ export default function Conversation() {
       requestControllerRef.current ||
       booting ||
       !id ||
-      inCall
+      inCall ||
+      !validTurn(text)
     )
       return;
     const ctrl = new AbortController();
@@ -404,7 +528,7 @@ export default function Conversation() {
     setCanRetry(false);
     const appended = retry
       ? {
-          messages: messagesRef.current.slice(0, lastUser + 1),
+          messages: messagesRef.current,
           meta: turnMetaRef.current,
         }
       : appendUserTurn(messagesRef.current, turnMetaRef.current, text, {
@@ -417,7 +541,7 @@ export default function Conversation() {
     turnMetaRef.current = appended.meta;
     setTurnMeta(appended.meta);
     setMessages(next);
-    setInput("");
+    if (!retry) setInput("");
     setError(null);
     setLoading(true);
     const custom = isCustom ? (customScene ?? undefined) : undefined;
@@ -435,7 +559,7 @@ export default function Conversation() {
     };
     try {
       // Stream the reply token-by-token for lower perceived latency.
-      const full = await streamChat(id, next, onText, ctrl.signal, custom);
+      const full = await streamChat(id, next, onText, ctrl.signal, custom, practiceExpression);
       readingStream = false;
       if (!live()) return;
       accepted = true;
@@ -443,27 +567,27 @@ export default function Conversation() {
       setStreaming(false);
       partialReply.current = null;
       putReply(next.length, full);
-    } catch {
+    } catch (error) {
       readingStream = false;
-      if (!live()) return;
-      // Recover the whole turn through the plain endpoint if the stream fails.
+      if (!live() || handleRejection(error, next)) return;
+      // Recover transport failures through the plain endpoint.
       try {
-        const r = await postChat(id, next, ctrl.signal, custom);
+        const r = await postChat(id, next, ctrl.signal, custom, practiceExpression);
         if (!live()) return;
         accepted = true;
         autoSpeakAllowedRef.current = true;
         setStreaming(false);
         partialReply.current = null;
         putReply(next.length, r.reply);
-      } catch {
-        if (!live()) return;
+      } catch (fallbackError) {
+        if (!live() || handleRejection(fallbackError, next)) return;
         discardPartialReply();
         setStreaming(false);
         setCanRetry(true);
         setError(
           started
             ? "回复中断，请重试。"
-            : "发送失败，请确认后端在运行后重试。",
+            : "发送失败，请检查网络后重试。",
         );
       }
     } finally {
@@ -477,141 +601,103 @@ export default function Conversation() {
     }
   }
 
-  // Push-to-talk: record one clip, transcribe into the input box.
+  // Reserve the microphone synchronously, including while permission is pending.
   async function handleMic() {
-    if (!isCurrent() || transcribing || booting || inCall || loading || callStarting) return;
-    if (recording) {
-      setRecording(false);
-      const rec = recorderRef.current;
-      recorderRef.current = null;
-      const recordingOperation = recordingOperationRef.current;
-      recordingOperationRef.current = null;
-      const live = recordingLiveRef.current;
-      recordingLiveRef.current = null;
-      if (recordingOperation?.timer) clearTimeout(recordingOperation.timer);
-      if (!rec) {
-        live?.close();
+    if (!canInteract() || booting || callAttemptRef.current || requestControllerRef.current) return;
+    const current = recordingOperationRef.current;
+    if (current) {
+      if (current.capture && current.timer !== null) {
+        clearTimeout(current.timer);
+        current.timer = null;
+        await finishRecording(current, current.capture);
+      }
+      return;
+    }
+
+    const operation: RecordingOperation = { controller: new AbortController(), timer: null, capture: null };
+    recordingOperationRef.current = operation;
+    bindInteraction(operation.controller.signal, newInteractionId());
+    setMicPhase("starting");
+    setCanRetry(false);
+    setError(null);
+    const limitRecording = () => {
+      if (recordingOperationRef.current !== operation) return;
+      cancelRecordingOperation();
+      if (isCurrent()) {
+        setMicPhase("idle");
+        setError("录音最长180秒，请缩短后再试。");
+      }
+    };
+    try {
+      speakingRef.current?.stop();
+      const capture = await startSpeechRecording(operation.controller.signal, limitRecording);
+      if (!isCurrent() || recordingOperationRef.current !== operation) {
+        capture.live?.close();
+        await capture.stop();
         return;
       }
-      setTranscribing(true);
-      setError(null);
-      const controller = new AbortController();
-      bindInteraction(
-        controller.signal,
-        getInteraction(recordingOperation?.controller.signal) ?? newInteractionId(),
-      );
-      transcriptionControllerRef.current = controller;
-      try {
-        const pcm = await rec.stop();
-        if (!isCurrent()) {
-          live?.close();
-          return;
-        }
-        const spokenText = (await transcribeSpeech(pcm, controller.signal, "auto", live ?? undefined)).trim();
-        if (!isCurrent()) return;
-        if (spokenText) {
-          // Speaking app: send the recognized speech right away (combining any
-          // already-typed text) instead of making the learner tap send. The box
-          // stays for typing / fixing a misheard word. send() clears it.
-          const typedPrefix = input.trim();
-          const combined = typedPrefix
-            ? `${typedPrefix} ${spokenText}`
-            : spokenText;
-          void send(combined, {
-            source: typedPrefix ? "mixed" : "voice",
-            spokenText,
-            pcm,
-          }, false, getInteraction(controller.signal));
-        } else {
-          setError("没听清，再说一次试试？");
-        }
-      } catch (error) {
-        if (isCurrent()) {
-          if (error instanceof IncompleteTranscriptionError) {
-            const typedPrefix = input.trim();
-            setInput(typedPrefix ? `${typedPrefix} ${error.partialText}` : error.partialText);
-            setInputMode("text");
-            setError(error.message);
-          } else if (isAsrQuotaError(error)) {
-            const partial = error.partialText?.trim();
-            if (partial) {
-              const typedPrefix = input.trim();
-              setInput(typedPrefix ? `${typedPrefix} ${partial}` : partial);
-              setInputMode("text");
-            }
-            setError(ASR_QUOTA_MESSAGE);
-          } else {
-            setError("语音识别失败，请检查麦克风权限或后端，或直接打字。");
-          }
-        }
-      } finally {
-        live?.close();
-        if (transcriptionControllerRef.current === controller) transcriptionControllerRef.current = null;
-        if (isCurrent()) setTranscribing(false);
+      operation.capture = capture;
+      operation.timer = setTimeout(() => {
+        if (operation.timer !== null) limitRecording();
+      }, MAX_RECORDING_MS);
+      setMicPhase("recording");
+    } catch {
+      if (recordingOperationRef.current !== operation) return;
+      cancelRecordingOperation();
+      if (isCurrent()) {
+        setMicPhase("idle");
+        setError("无法使用麦克风，请允许权限后重试，或直接打字。");
       }
-    } else {
-      setError(null);
-      const operation = { controller: new AbortController(), timer: null as ReturnType<typeof setTimeout> | null, bytes: 0, limited: false };
-      bindInteraction(operation.controller.signal, newInteractionId());
-      recordingOperationRef.current = operation;
-      const live = createLiveTranscription(operation.controller.signal);
-      recordingLiveRef.current = live;
-      const limitRecording = () => {
-        if (operation.limited) return;
-        operation.limited = true;
-        if (operation.timer) clearTimeout(operation.timer);
+    }
+  }
+
+  async function finishRecording(operation: RecordingOperation, capture: SpeechRecording) {
+    const active = () => isCurrent() && recordingOperationRef.current === operation;
+    const { signal } = operation.controller;
+    const prefix = input.trim();
+    const combine = (text: string) => prefix ? `${prefix} ${text}` : text;
+    setMicPhase("transcribing");
+    try {
+      // Keep this operation alive until the recorder has published its tail.
+      const pcm = await capture.stop();
+      if (!active()) return;
+      const spokenText = (await transcribeSpeech(pcm, signal, capture.mode, capture.live)).trim();
+      if (!active()) return;
+      if (!spokenText) {
+        setError("没听清，再说一次试试？");
+        return;
+      }
+      void send(combine(spokenText), {
+        source: prefix ? "mixed" : "voice",
+        spokenText,
+        pcm,
+      }, false, getInteraction(signal));
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof IncompleteTranscriptionError) {
+        editDraft(combine(error.partialText), error.message);
+      } else if (isAsrQuotaError(error)) {
+        const partial = error.partialText?.trim();
+        if (partial) editDraft(combine(partial), ASR_QUOTA_MESSAGE);
+        else setError(ASR_QUOTA_MESSAGE);
+      } else {
+        setError("语音识别失败，请检查网络后重新录音，或直接打字。");
+      }
+    } finally {
+      if (recordingOperationRef.current === operation) {
         recordingOperationRef.current = null;
-        recordingLiveRef.current = null;
-        live.close();
-        recorderRef.current = null;
-        operation.controller.abort();
-        if (isCurrent()) {
-          setRecording(false);
-          setError("录音最长180秒，请缩短后再试。");
-        }
-      };
-      try {
-        speakingRef.current?.stop();
-        const rec = await startRecording(pcm => {
-          if (recordingOperationRef.current !== operation) return;
-          operation.bytes += pcm.byteLength;
-          live.send(pcm);
-          if (operation.bytes > MAX_AUDIO_BYTES) limitRecording();
-        }, operation.controller.signal);
-        if (!isCurrent() || operation.limited) {
-          live.close();
-          recordingLiveRef.current = null;
-          await rec.stop();
-          return;
-        }
-        recorderRef.current = rec;
-        operation.timer = setTimeout(limitRecording, MAX_RECORDING_MS);
-        setRecording(true);
-      } catch {
-        live.close();
-        recordingLiveRef.current = null;
-        if (operation.timer) clearTimeout(operation.timer);
-        recordingOperationRef.current = null;
-        recorderRef.current = null;
-        if (isCurrent() && !operation.limited) setError("无法使用麦克风，请允许权限后重试，或直接打字。");
+        capture.live?.close();
+        if (isCurrent()) setMicPhase("idle");
       }
     }
   }
 
   // Hands-free call mode: listen -> ASR -> reply -> speak -> repeat.
   async function startCall() {
-    if (!isCurrent()) return;
-    if (
-      !id ||
-      booting ||
-      inCall ||
-      callStarting ||
-      loading ||
-      recording ||
-      transcribing
-    )
-      return;
-    const attempt = ++callAttemptRef.current;
+    if (!canInteract() || !id || booting || callAttemptRef.current ||
+        requestControllerRef.current || recordingOperationRef.current) return;
+    const attempt = new AbortController();
+    callAttemptRef.current = attempt;
     autoSpeakAllowedRef.current = false;
     setCallStarting(true);
     speakingRef.current?.stop();
@@ -625,12 +711,14 @@ export default function Conversation() {
         },
         preferLocalAsr: isMoonshineTranscriptionReady,
         transcribe: (pcm, engine, signal, liveFailure) => {
-          if (!isCurrent()) return Promise.reject(new DOMException("Identity changed", "AbortError"));
-          return transcribeSpeech(pcm, signal, engine === "cloud" ? "cloud" : "auto", undefined, liveFailure);
+          if (!isCurrent() || attempt !== callAttemptRef.current) return Promise.reject(new DOMException("Call ended", "AbortError"));
+          return transcribeSpeech(pcm, signal, engine, undefined, liveFailure);
         },
-        onPartial: (t) => { if (isCurrent()) setLiveCaption(t); },
+        onPartial: (t) => { if (isCurrent() && attempt === callAttemptRef.current) setLiveCaption(t); },
         reply: async (userText, pcm, onSpeaking, signal) => {
           if (signal.aborted || !isCurrent() || attempt !== callAttemptRef.current) return "cancelled";
+          if (!validTurn(userText)) return "cancelled";
+          setCanRetry(false);
           activeVoiceReply.current = signal;
           const live = () => isCurrent() && !signal.aborted &&
             activeVoiceReply.current === signal && attempt === callAttemptRef.current;
@@ -674,7 +762,7 @@ export default function Conversation() {
             if (!mutedRef.current) queue.feed(txt);
           };
           try {
-            const full = await streamChat(id, next, onText, signal, custom);
+            const full = await streamChat(id, next, onText, signal, custom, practiceExpression);
             readingStream = false;
             if (!live()) return "cancelled";
             partialReply.current = null;
@@ -686,6 +774,7 @@ export default function Conversation() {
             readingStream = false;
             queue.stop();
             if (!live()) return "cancelled";
+            if (handleRejection(err, next)) return "cancelled";
             if (started) {
               discardPartialReply();
               throw err;
@@ -695,7 +784,7 @@ export default function Conversation() {
             callPreparationRef.current?.dispose();
             callPreparationRef.current = preparation ?? null;
             try {
-              const r = await postChat(id, next, signal, custom);
+              const r = await postChat(id, next, signal, custom, practiceExpression);
               if (!live()) return "cancelled";
               partialReply.current = null;
               putReply(next.length, r.reply);
@@ -715,6 +804,9 @@ export default function Conversation() {
                 if (callQueueRef.current === fallback)
                   callQueueRef.current = null;
               }
+            } catch (fallbackError) {
+              if (!live() || handleRejection(fallbackError, next)) return "cancelled";
+              throw fallbackError;
             } finally {
               preparation?.dispose();
               if (callPreparationRef.current === preparation) callPreparationRef.current = null;
@@ -734,9 +826,9 @@ export default function Conversation() {
           speakingRef.current?.stop();
         },
         onError: (msg) => {
-          if (isCurrent()) setError(msg);
+          if (isCurrent() && attempt === callAttemptRef.current) setError(msg);
         },
-      });
+      }, attempt.signal);
       if (!isCurrent() || attempt !== callAttemptRef.current) {
         call.end();
         return;
@@ -744,17 +836,17 @@ export default function Conversation() {
       callRef.current = call;
       setCallPhase("listening");
     } catch {
-      if (isCurrent())
+      if (isCurrent() && attempt === callAttemptRef.current) {
+        callAttemptRef.current = null;
         setError("无法开始通话，请允许麦克风权限，或用打字 / 点击录音。");
+      }
     } finally {
-      if (isCurrent()) setCallStarting(false);
+      if (isCurrent() && (!callAttemptRef.current || attempt === callAttemptRef.current)) setCallStarting(false);
     }
   }
 
   function endCall() {
-    callAttemptRef.current += 1;
-    callRef.current?.end("user");
-    callRef.current = null;
+    cancelCall("user");
     discardPartialReply();
     setCallPhase(null);
     setLiveCaption("");
@@ -772,7 +864,7 @@ export default function Conversation() {
   }
 
   function toggleCorrection(entry: Correction) {
-    if (!isCurrent()) return;
+    if (!canInteract()) return;
     const key = correctionKey(entry);
     const current = marksRef.current;
     const next = current.some((mark) => correctionKey(mark) === key)
@@ -783,23 +875,31 @@ export default function Conversation() {
   }
 
   function saveFavorite(turnIndex: number, original: string, confirmation: Promise<string | undefined>) {
-    if (!isCurrent() || goingToReportRef.current) return;
+    if (!canInteract()) return;
+    const selectedTurn = messagesRef.current[turnIndex];
     const pending = favoriteWrites.current;
     const write = confirmation.then(suggestion => {
       const turn = messagesRef.current[turnIndex];
-      if (!suggestion || generation !== getAuthGeneration() || turn?.role !== "user" || turn.content !== original) return;
+      if (!suggestion || generation !== getAuthGeneration() || turn !== selectedTurn || turn?.role !== "user" || turn.content !== original) return;
       const entry: Correction = { turn_index: turnIndex, original, suggestion, note: "", marked: true, self_marked: true };
       const key = correctionKey(entry);
       if (marksRef.current.some(mark => correctionKey(mark) === key)) return;
       marksRef.current = [...marksRef.current, entry];
       if (mountedRef.current) setMarkedCorrections(marksRef.current);
+      else {
+        // A favorite can be confirmed after leaving, while grading is still pending.
+        const pendingDraft = readConversationDraft(scope, practiceIdRef.current);
+        if (pendingDraft?.submitted === "background") {
+          saveConversationDraft(scope, { ...pendingDraft, marked: marksRef.current });
+        }
+      }
     }, () => undefined).finally(() => { pending.delete(write); });
     pending.add(write);
   }
 
   const reference = <ConversationReferences scenarioId={id} custom={customScene} messages={messages}
     waiting={booting || loading || streaming || callPhase === "thinking" || callPhase === "speaking"}
-    canInsert={!inCall && !recording && !transcribing && !callStarting && !booting && !loading}
+    canInsert={!inCall && !micBusy && !booting && !loading}
     insert={sentence => {
       setInput(sentence);
       setInputMode("text");
@@ -823,7 +923,7 @@ export default function Conversation() {
     speaking: "Pip 在说…",
     thinking: "Pip 正在想…",
     listening: "在听你说…（说完停顿一下我就接话）",
-  }[callPhase] : callStarting ? "正在连接麦克风…"
+  }[callPhase] : connecting ? "正在连接麦克风…"
     : recording ? "正在录音，结束后开始识别。"
     : transcribing ? "正在识别录音…"
     : loading ? "Pip 正在想怎么回答…"
@@ -871,7 +971,7 @@ export default function Conversation() {
             onClick={() => setShowVoiceSettings((value) => !value)}
             aria-label="语音设置"
             aria-expanded={showVoiceSettings}
-            disabled={inCall || callStarting}
+            disabled={inCall || micBusy}
             className="grid h-10 w-10 place-items-center rounded-full border border-border bg-surface text-ink shadow-soft disabled:opacity-40"
           >
             <Settings2 className="h-4 w-4" />
@@ -996,17 +1096,18 @@ export default function Conversation() {
             {((loading && !streaming) || callPhase === "thinking") && (
               <TypingBubble theme={t} />
             )}
+            {memoryOnly && <p className="learning-notice" role="status">浏览器未能保存进度，刷新或关闭此页会丢失草稿。</p>}
             {error && (
               <div
                 role="alert"
                 className="mx-auto w-fit rounded-full bg-[#ffe8e3] px-4 py-2 text-center text-xs font-semibold text-[#e6503d]"
               >
                 {error}
-                {canRetry && !inCall && (
+                {canRetry && !inCall && messages.at(-1)?.role === "user" && (
                   <button
                     type="button"
                     onClick={() => void send(undefined, undefined, true)}
-                    disabled={loading}
+                    disabled={loading || micBusy}
                     className="ml-2 font-bold underline"
                   >
                     重试回复
@@ -1052,7 +1153,7 @@ export default function Conversation() {
                       type="button"
                       aria-pressed={inputMode === mode}
                       onClick={() => setInputMode(mode)}
-                      disabled={recording || transcribing || callStarting}
+                      disabled={micBusy}
                       className={cn(
                         "min-h-10 rounded-full px-5 text-sm font-bold",
                         inputMode === mode
@@ -1068,13 +1169,7 @@ export default function Conversation() {
                   <button
                     type="button"
                     onClick={startCall}
-                    disabled={
-                      booting ||
-                      loading ||
-                      recording ||
-                      transcribing ||
-                      callStarting
-                    }
+                    disabled={booting || loading || micBusy}
                     className="practice-call mb-3 flex w-full items-center justify-center gap-2 px-5 py-3 font-bold disabled:opacity-50"
                   >
                     {callStarting ? (
@@ -1089,9 +1184,7 @@ export default function Conversation() {
                   <button
                     type="button"
                     onClick={handleMic}
-                    disabled={
-                      transcribing || booting || loading || callStarting
-                    }
+                    disabled={transcribing || booting || loading || connecting || savingFavorites}
                     aria-label={recording ? "结束录音" : "开始录音"}
                     title={recording ? "结束录音" : "按一下说，再按结束"}
                     className={cn(
@@ -1100,7 +1193,7 @@ export default function Conversation() {
                     )}
                     style={{ background: recording ? "var(--danger)" : t.base }}
                   >
-                    {transcribing ? (
+                    {transcribing || micPhase === "starting" ? (
                       <Loader2 className="h-5 w-5 animate-spin" />
                     ) : recording ? (
                       <Square className="h-4 w-4" />
@@ -1115,7 +1208,7 @@ export default function Conversation() {
                       value={input}
                       onChange={(e) => setInput(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") send();
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) void send();
                       }}
                       placeholder={
                         recording
@@ -1126,7 +1219,7 @@ export default function Conversation() {
                               ? "正在连接…"
                               : "用英文打字回复 Pip…"
                       }
-                      disabled={booting || recording || transcribing}
+                      disabled={booting || micBusy}
                       className="min-w-0 flex-1 bg-transparent px-2 text-ink outline-none placeholder:text-muted"
                     />
                   ) : (
@@ -1145,8 +1238,7 @@ export default function Conversation() {
                       disabled={
                         loading ||
                         booting ||
-                        recording ||
-                        transcribing ||
+                        micBusy ||
                         !input.trim()
                       }
                       aria-label="发送"
@@ -1163,6 +1255,21 @@ export default function Conversation() {
                       ? "通话自动接话 · 点击录音，再点结束"
                       : "按 Enter 发送 · 点英文可查词"}
                   </p>
+                  {connecting ? (
+                    <button type="button" className="text-xs font-semibold text-ink underline" onClick={() => {
+                      cancelRecordingOperation();
+                      cancelCall();
+                      setMicPhase("idle");
+                      setCallStarting(false);
+                    }}>
+                      取消连接
+                    </button>
+                  ) : (hasUserTurn || input.trim()) && scope && (
+                    <button type="button" className="text-xs font-semibold text-ink underline"
+                      disabled={savingFavorites || micBusy} onClick={() => void finish(true)}>
+                      暂停练习
+                    </button>
+                  )}
                 </div>
               </>
             )}

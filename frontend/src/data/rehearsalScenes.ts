@@ -5,49 +5,55 @@ import {
   Ruler, Scale, Shirt, Signpost, StickyNote, Target, Thermometer, Ticket, Users, UtensilsCrossed, Volume2,
   type LucideIcon,
 } from "lucide-react";
-import everyday from "../assets/prep/everyday-scenes.webp";
-import work from "../assets/prep/work-scenes.webp";
-import customAtlas from "../assets/prep/custom-scenes.webp";
 import type { CustomScene } from "../lib/api";
 
 export type RehearsalAir = "cafe" | "cafe-rain" | "daylight" | "sky" | "leaves" | "lamplight" | "screen" | "water";
 
 interface RehearsalScene {
-  atlas: string;
-  cell: number;
+  image: string;
+  small: string;
   air: RehearsalAir;
   icons: readonly LucideIcon[];
 }
 
-const scenes: Record<string, RehearsalScene> = {
-  airport: { atlas: everyday, cell: 0, air: "sky", icons: [Ticket, Luggage, Signpost] },
-  hotel: { atlas: everyday, cell: 1, air: "lamplight", icons: [Bell, Coffee, Clock3] },
-  doctor: { atlas: everyday, cell: 2, air: "daylight", icons: [Thermometer, Moon, CalendarCheck] },
-  restaurant: { atlas: everyday, cell: 3, air: "lamplight", icons: [UtensilsCrossed, ChefHat, Receipt] },
-  shopping: { atlas: everyday, cell: 4, air: "daylight", icons: [Shirt, Ruler, RotateCcw] },
-  directions: { atlas: everyday, cell: 5, air: "leaves", icons: [MapPin, Footprints, CornerUpRight] },
-  interview: { atlas: everyday, cell: 6, air: "daylight", icons: [Briefcase, ListChecks, Target] },
-  party: { atlas: everyday, cell: 7, air: "lamplight", icons: [Users, Music, MessagesSquare] },
-  friend: { atlas: everyday, cell: 8, air: "leaves", icons: [MessagesSquare, BookOpen, CalendarDays] },
-  standup: { atlas: work, cell: 0, air: "daylight", icons: [StickyNote, Flag, ListTodo] },
-  presentation: { atlas: work, cell: 1, air: "screen", icons: [ChartColumn, ClipboardCheck, CircleHelp] },
-  networking: { atlas: work, cell: 2, air: "daylight", icons: [Briefcase, Lightbulb, Handshake] },
-  phone: { atlas: work, cell: 3, air: "daylight", icons: [Phone, Hash, ListChecks] },
-  negotiation: { atlas: work, cell: 4, air: "lamplight", icons: [CalendarDays, Scale, FileCheck] },
-  videocall: { atlas: work, cell: 5, air: "screen", icons: [Volume2, Monitor, ListTodo] },
-  oneonone: { atlas: work, cell: 6, air: "daylight", icons: [MessagesSquare, ChartColumn, CalendarCheck] },
-  pitch: { atlas: work, cell: 7, air: "screen", icons: [Flag, Lightbulb, ArrowRight] },
-  custom: { atlas: work, cell: 8, air: "daylight", icons: [] },
-  ferry: { atlas: customAtlas, cell: 0, air: "water", icons: [] },
-  rail: { atlas: customAtlas, cell: 1, air: "sky", icons: [] },
-  bank: { atlas: customAtlas, cell: 2, air: "lamplight", icons: [] },
-  pharmacy: { atlas: customAtlas, cell: 3, air: "daylight", icons: [] },
-  apartment: { atlas: customAtlas, cell: 4, air: "lamplight", icons: [] },
-  library: { atlas: customAtlas, cell: 5, air: "daylight", icons: [] },
-  market: { atlas: customAtlas, cell: 6, air: "leaves", icons: [] },
-  museum: { atlas: customAtlas, cell: 7, air: "lamplight", icons: [] },
-  gym: { atlas: customAtlas, cell: 8, air: "daylight", icons: [] },
+const themes: Record<string, Pick<RehearsalScene, "air" | "icons">> = {
+  airport: { air: "sky", icons: [Ticket, Luggage, Signpost] },
+  hotel: { air: "lamplight", icons: [Bell, Coffee, Clock3] },
+  doctor: { air: "daylight", icons: [Thermometer, Moon, CalendarCheck] },
+  restaurant: { air: "lamplight", icons: [UtensilsCrossed, ChefHat, Receipt] },
+  shopping: { air: "daylight", icons: [Shirt, Ruler, RotateCcw] },
+  directions: { air: "leaves", icons: [MapPin, Footprints, CornerUpRight] },
+  interview: { air: "daylight", icons: [Briefcase, ListChecks, Target] },
+  party: { air: "lamplight", icons: [Users, Music, MessagesSquare] },
+  friend: { air: "leaves", icons: [MessagesSquare, BookOpen, CalendarDays] },
+  standup: { air: "daylight", icons: [StickyNote, Flag, ListTodo] },
+  presentation: { air: "screen", icons: [ChartColumn, ClipboardCheck, CircleHelp] },
+  networking: { air: "daylight", icons: [Briefcase, Lightbulb, Handshake] },
+  phone: { air: "daylight", icons: [Phone, Hash, ListChecks] },
+  negotiation: { air: "lamplight", icons: [CalendarDays, Scale, FileCheck] },
+  videocall: { air: "screen", icons: [Volume2, Monitor, ListTodo] },
+  oneonone: { air: "daylight", icons: [MessagesSquare, ChartColumn, CalendarCheck] },
+  pitch: { air: "screen", icons: [Flag, Lightbulb, ArrowRight] },
+  custom: { air: "daylight", icons: [] },
+  ferry: { air: "water", icons: [] },
+  rail: { air: "sky", icons: [] },
+  bank: { air: "lamplight", icons: [] },
+  pharmacy: { air: "daylight", icons: [] },
+  apartment: { air: "lamplight", icons: [] },
+  library: { air: "daylight", icons: [] },
+  market: { air: "leaves", icons: [] },
+  museum: { air: "lamplight", icons: [] },
+  gym: { air: "daylight", icons: [] },
 };
+
+const images = import.meta.glob<string>("../assets/prep/scenes/*.webp", { eager: true, import: "default" });
+const scenes: Record<string, RehearsalScene> = Object.fromEntries(
+  Object.entries(themes).map(([name, theme]) => [name, {
+    ...theme,
+    image: images[`../assets/prep/scenes/${name}.webp`],
+    small: images[`../assets/prep/scenes/${name}-small.webp`],
+  }]),
+);
 
 // Prefer a place named in the title, then look at the role, goal and scene setup.
 const settings: readonly [id: string, keywords: RegExp][] = [

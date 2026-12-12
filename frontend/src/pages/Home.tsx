@@ -3,13 +3,13 @@ import { Link } from "react-router-dom";
 import { ArrowRight, BookOpen, Quote, Route, Volume2 } from "lucide-react";
 import { DailyScenePick } from "../components/DailyScenePick";
 import { DailyGoal } from "../components/DailyGoal";
+import { DailyStudy } from "../components/StudyInsights";
 import { PracticeCheckIn, PracticeRewards, type HomeRewardAction } from "../components/PracticeRewards";
 import { BottomNav } from "../components/BottomNav";
 import { BackendStatus } from "../components/BackendStatus";
 import { PipFeedbackBubble } from "../components/FeedbackEntry";
 import { quotes } from "../data/quotes";
 import { speakText } from "../lib/speech";
-import { useProfileData } from "../hooks/useProfileData";
 import { useRewardWallet } from "../hooks/useRewardWallet";
 import { useAuth } from "../store/auth";
 
@@ -24,8 +24,7 @@ export default function Home() {
   const quote = quotes[Math.floor(Date.now() / 86400000) % quotes.length];
   const owner = useAuth(state => state.user?.id ?? null);
   const generation = useAuth(state => state.generation);
-  const { stats, errors, reload } = useProfileData(owner, false);
-  const rewards = useRewardWallet(stats?.today_count);
+  const rewards = useRewardWallet();
   const [rewardAction, setRewardAction] = useState<HomeRewardAction | null>(null);
 
   function claimReward(action: HomeRewardAction) {
@@ -88,10 +87,11 @@ export default function Home() {
         <div className="mx-auto home-content">
           <div className="home-recommend">
             <DailyScenePick />
-            <DailyGoal stats={stats} error={errors.includes("stats")} reload={reload}>
+            <DailyGoal wallet={rewards.wallet} error={!!rewards.error} reload={rewards.refresh}>
               <PracticeRewards rewards={rewards} action={rewardAction} onClaim={claimReward} />
             </DailyGoal>
           </div>
+          <DailyStudy />
           <section className="home-quote">
             <h2>
               <Quote aria-hidden="true" />

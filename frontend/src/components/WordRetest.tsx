@@ -21,6 +21,7 @@ export function WordRetest(props: RetestProps) {
 }
 
 function WordRetestContent({ onClose, onFocus }: RetestProps) {
+  const storageLimited = useWords(s => s.retestStorageLimited);
   const [state, setState] = useState<WordRetestState | null>(null);
   const [includeScene, setIncludeScene] = useState(false);
   const [running, setRunning] = useState(false);
@@ -201,6 +202,9 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
     setError("");
     try {
       const result = await startWordRetest(includeScene, round?.id);
+      // Starting a round can import scene bookmarks even if navigation closed
+      // this view before the server confirmed the import.
+      if (includeScene && generation.current === getAuthGeneration()) void useWords.getState().refresh();
       if (!current()) return;
       setInitialSecondTry(false);
       setState(previous => previous && { ...previous, round: result });
@@ -225,6 +229,9 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
           <p role="status">剩余 {round.reinforcement_remaining} 条补练</p>}
       </> : null}
     </div>
+    {storageLimited && <p role="status" className="wordbag-retest-error">
+      本地存储受限，刷新或关闭页面后可能丢失未同步的作答和待查看的讲解。已保存的定级不受影响。
+    </p>}
     {error && <p role="alert" className="wordbag-retest-error">{error}</p>}
     {staleWord && <p role="alert" className="wordbag-retest-error">这条收藏的学习进度已更新，请重新作答。</p>}
     {!state ? error ? <button type="button" className="ui-secondary" onClick={() => { setError(""); setAttempt(n => n + 1); }}>重试读取</button>
@@ -260,9 +267,9 @@ function WordRetestContent({ onClose, onFocus }: RetestProps) {
           if (!current()) throw new DOMException("Identity changed", "AbortError");
           saveRetestFirstMiss(item.word, round.id, item.position);
         }}
-        review={(word, choice) => record(round, choice === "uncertain" ? choice : choice ? "familiar" : "forgot", {
+        review={(word, choice, _intent, _activity, recall) => record(round, choice === "uncertain" ? choice : choice ? "familiar" : "forgot", {
           waitForFeedback: choice === false,
-          learningSnapshot: { learning: isLearningWord(word), last_reviewed: word.last_reviewed ?? null },
+          learningSnapshot: { learning: isLearningWord(word), last_reviewed: word.last_reviewed ?? null, recall },
         })}
         onRetestFeedbackContinue={continueAfterFeedback}
         onReinforce={(_word, feedback) => record(round, "reinforced", { feedback })}

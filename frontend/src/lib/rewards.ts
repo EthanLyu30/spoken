@@ -47,10 +47,10 @@ async function loadEquipment(generation: number) {
   }
 }
 
-export function useRewardEquipped(item: RewardItem, enabled = true): boolean {
+export function useRewardEquipped(item: RewardItem, enabled = true, load = true): boolean {
   const generation = equipment(s => s.generation);
   const equipped = equipment(s => s.items.includes(item));
-  useEffect(() => { if (enabled) void loadEquipment(generation); }, [enabled, generation]);
+  useEffect(() => { if (enabled && load) void loadEquipment(generation); }, [enabled, load, generation]);
   return enabled && equipped;
 }
 

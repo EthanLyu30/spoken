@@ -1,11 +1,24 @@
 import { reportTiming } from "./telemetry";
 
+/** Both chat endpoints reject the same client errors. Retrying the plain
+ * endpoint cannot fix these and may consume another rate-limit slot. */
+export function chatRejectionMessage(error: unknown): string | null {
+  const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+  if (typeof status !== "number" || status < 400 || status >= 500) return null;
+  if (status === 429) return "发送太频繁了，请稍后再试。";
+  if (status === 401 || status === 403) return "无法继续对话，请重新登录后再试。";
+  if (status === 400 || status === 413 || status === 422) return "这条消息未能发送，请修改内容后再试。";
+  return "暂时无法发送，请刷新页面后再试。";
+}
+
 export async function readChatStream(
   response: Response,
   onText: (text: string) => void,
   timing?: {requestedAt: number; interactionId?: string},
 ): Promise<string> {
-  if (!response.ok || !response.body) throw new Error(`chat stream failed: ${response.status}`);
+  if (!response.ok || !response.body) {
+    throw Object.assign(new Error(`chat stream failed: ${response.status}`), { status: response.status });
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const events = response.headers.get("content-type")?.includes("text/event-stream");

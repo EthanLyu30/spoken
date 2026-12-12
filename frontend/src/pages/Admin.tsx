@@ -83,6 +83,8 @@ const speechDiagnosticValues: Record<string, Record<string, string>> = {
   speech_fallback_failure: speechFallbackFailures,
 };
 const names: Record<string, string> = {
+  "page.load": "页面加载 · 抽样", "page.error": "页面渲染失败", "mic.start": "麦克风启动",
+  "page.lcp": "最大内容显示", "page.inp": "交互响应", "page.cls": "布局偏移",
   [feedbackPoolOperation]: "反馈奖池 · 状态读取",
   "POST /api/chat/stream": "场景对话 · 流式回复", "POST /api/chat": "场景对话 · 普通回复",
   "POST /api/interview/score": "Interview · 四题评分", "POST /api/asr": "录音识别",
@@ -515,6 +517,24 @@ export default function Admin() {
           <div><dt>连接池超时</dt><dd>{number(data.database.pool_timeouts)} 次<small>已捕获的连接池等待超时</small></dd></div>
         </dl>
       </section>}
+      {!diagnostics && !viewingFeedbackPool && data.review_writes && <section className="admin-panel admin-summary-panel" aria-label="服务稳定性">
+        <div className="admin-panel-heading"><h2>服务稳定性</h2></div>
+        <dl>
+          <div><dt>请求限流</dt><dd>{number(data.rate_limited ?? 0)} 次<small>HTTP 429</small></dd></div>
+          <div><dt>复习与重测保存失败</dt><dd>{failureRatio(data.review_writes)}<small>失败 / 已完成请求</small></dd></div>
+          <div><dt>事件循环最大延迟</dt><dd>{ms(data.loop_lag_max_ms ?? null)}<small>当前进程最近 60 次采样</small></dd></div>
+        </dl>
+      </section>}
+      {!diagnostics && filters.source === "browser" && data.page_quality && <section className="admin-panel admin-summary-panel" aria-label="页面与录音">
+        <div className="admin-panel-heading"><h2>页面与录音</h2><span>页面指标抽样 10% · P75</span></div>
+        <dl>
+          <div><dt>主要内容显示 LCP</dt><dd>{ms(data.page_quality.lcp_p75_ms)}</dd></div>
+          <div><dt>交互响应 INP</dt><dd>{ms(data.page_quality.inp_p75_ms)}</dd></div>
+          <div><dt>布局偏移 CLS</dt><dd>{data.page_quality.cls_p75?.toFixed(3) ?? "—"}</dd></div>
+          <div><dt>页面加载失败 / 样本</dt><dd>{failureRatio(data.page_quality.route)}</dd></div>
+          <div><dt>录音启动失败 / 尝试</dt><dd>{failureRatio(data.page_quality.mic)}</dd></div>
+        </dl>
+      </section>}
       {filters.source === "browser" && data.asr_replays && <AsrReplaySummary summary={data.asr_replays}
         onlyReplays={filters.delivery === "replay"} />}
       {!diagnostics && data.experience && <ExperienceOverview experience={data.experience}
@@ -611,6 +631,10 @@ function SampleRange({ coverage, listOnly }: { coverage: AdminSampleCoverage; li
 }
 
 const replayPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
+
+function failureRatio({ attempts, failed }: { attempts: number; failed: number }) {
+  return attempts ? `${number(failed)} / ${number(attempts)}` : "—";
+}
 
 function AsrReplaySummary({ summary, onlyReplays }: { summary: AdminAsrReplays; onlyReplays: boolean }) {
   const { count, failed_count, unclassified_count, delay_samples, median_delay_ms } = summary;

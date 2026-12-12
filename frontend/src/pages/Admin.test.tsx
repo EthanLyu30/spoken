@@ -62,7 +62,7 @@ it("shows database timings and opens feedback pool diagnostics within the curren
   const pollTime = "2026-11-12T11:30:00.000Z";
   fetcher.mockImplementation(async (url: string) => new Response(JSON.stringify(url.includes("/overview")
     ? { ...overview, count: 24, server_release: deployedRelease, feedback_pool: { count: 40, errors: 2, timeouts: 1 },
-      coverage: { oldest_at: null, newest_at: null },
+      coverage: { oldest_at: null, newest_at: null }, rate_limited: 3, loop_lag_max_ms: 85, review_writes: { attempts: 18, failed: 1 },
       database: { acquire_p95_ms: 45, acquire_samples: 22, query_p95_ms: 12, query_samples: 21, pool_timeouts: 1 } }
     : { items: [], total: 1, coverage: { oldest_at: pollTime, newest_at: pollTime } }), { status: 200 }));
   show("overview");
@@ -73,6 +73,9 @@ it("shows database timings and opens feedback pool diagnostics within the curren
     expect(within(database).getByText("45 ms")).toBeVisible();
     expect(within(database).getByText("12 ms")).toBeVisible();
     expect(within(database).getByText("22 个样本")).toBeVisible();
+    expect(screen.getByText("请求限流")).toBeVisible();
+    expect(screen.getByText("85 ms")).toBeVisible();
+    expect(screen.getByText("1 / 18")).toBeVisible();
   });
 
   fireEvent.click(screen.getByRole("button", { name: "查看奖池调用" }));

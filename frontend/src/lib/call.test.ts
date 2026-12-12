@@ -130,6 +130,25 @@ describe("voice call ASR engine boundaries", () => {
     expect(mocks.openAsrStream).not.toHaveBeenCalled();
   });
 
+  it("cancels a delayed call before creating an audio graph and reports the start once", async () => {
+    const events: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      events.push(JSON.parse(String(init.body)));
+      return new Response(null, { status: 202 });
+    });
+    let grant!: (value: MediaStream) => void;
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockReturnValue(new Promise(resolve => { grant = resolve; }));
+    const stop = vi.fn();
+    const controller = new AbortController();
+    const call = startVoiceCall({ onPhase: vi.fn(), transcribe: vi.fn(), reply: vi.fn(), onError: vi.fn() }, controller.signal);
+    controller.abort();
+    grant({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+    await expect(call).rejects.toMatchObject({ name: "AbortError" });
+    expect(stop).toHaveBeenCalledOnce();
+    expect(latestProcessor).toBeNull();
+    expect(events).toEqual([expect.objectContaining({ operation: "mic.start", outcome: "cancelled" })]);
+  });
+
   it("aborts a pending cloud stream handshake synchronously when call ownership changes", async () => {
     const { setToken } = await import("./authToken");
     setToken("call-stream-a");
@@ -160,6 +179,7 @@ describe("voice call ASR engine boundaries", () => {
       for (let i = 0; i < 4; i++) pushFrame(0);
       await vi.waitFor(() => expect(fetcher.mock.calls.map(([, options]) => JSON.parse(options.body).operation)).toContain("voice.complete"));
       const events = fetcher.mock.calls.map(([, options]) => JSON.parse(options.body));
+      expect(events.filter(event => event.operation === "mic.start")).toEqual([expect.objectContaining({ outcome: "ok" })]);
       expect(turnId).toMatch(/^[a-f0-9]{32}$/);
       expect(events.find(event => event.operation === "voice.first_audio").interaction_id).toBe(turnId);
       expect(JSON.stringify(events)).not.toContain("private utterance");

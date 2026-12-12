@@ -2,24 +2,31 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
-const api = vi.hoisted(() => ({ getSession: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), getWords: vi.fn(), postTurnCorrection: vi.fn(), setCorrectionPractice: vi.fn() }));
+const api = vi.hoisted(() => ({ getSession: vi.fn(), getStats: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), getWords: vi.fn(), postTurnCorrection: vi.fn(), setCorrectionPractice: vi.fn() }));
 vi.mock("../lib/api", () => api);
 vi.mock("../components/Buddy", () => ({ Buddy: () => null }));
 vi.mock("../components/dictionary/InteractiveEnglishText", () => ({ InteractiveEnglishText: ({ text }: { text: string }) => <span>{text}</span> }));
 import Report from "./Report";
+import { ConversationResume } from "../components/ConversationResume";
 import { useSession } from "../store/session";
 import { useCustomScene } from "../store/custom";
 import { useWords } from "../store/words";
 import { setToken } from "../lib/authToken";
 import { persistSessionOnce, unscoredSession } from "../lib/sessionSave";
+import { conversationScope, readConversationDraft, saveConversationDraft } from "../lib/conversationDraft";
+import { latestReport, rememberReport } from "../lib/reportDraft";
 const feedback = { overall: 80, summary: "Nice work", tip: "Keep going", scores: [], corrections: [], phrases: [] };
 let sequence = 0;
 beforeEach(() => {
   vi.resetAllMocks();
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith("spoken-conversation-v1:")) localStorage.removeItem(key);
+  }
   useCustomScene.getState().clear();
   setToken(`report-${++sequence}`);
   useSession.getState().setSession("cafe", [{ role: "user", content: "Coffee please" }], `practice-${sequence}`);
   useWords.getState().reset(); api.getWords.mockResolvedValue([]);
+  api.getStats.mockResolvedValue({ total_sessions: 1, total_practice: 0 });
   api.postFeedback.mockResolvedValue(feedback); api.postSession.mockResolvedValue({});
 });
 const mount = (id = useSession.getState().practiceId) => render(
@@ -31,6 +38,128 @@ const openSaved = (query = "") => render(<MemoryRouter initialEntries={[`/report
   <Routes><Route path="/report/saved/:savedSessionId" element={<Report />} /></Routes>
 </MemoryRouter>);
 
+const token = (ver: string) => "header." + btoa(JSON.stringify({ sub: "817", ver })) + ".signature";
+
+function pendingReport() {
+  setToken(token("report-owner"));
+  useSession.getState().clear();
+  const custom = { title: "Bike repair", title_zh: "修车", partner_role: "Mechanic", goal: "Get a price",
+    persona: "Repair bikes", opening_line: "What's broken?" };
+  const scope = conversationScope("custom", custom);
+  const messages = [{ role: "user" as const, content: "How much for a wheel?" }];
+  const practiceId = `interrupted-${sequence}`;
+  const marked = [{ original: "a wheel", suggestion: "a new wheel", note: "", category: "word_choice" as const, marked: true, turn_index: 0 }];
+  saveConversationDraft(scope, { practiceId, input: "", inputMode: "voice", messages, marked,
+    submitted: "report", practiceExpression: "a wheel" });
+  return { scope, messages, custom, practiceId, marked };
+}
+
+it("recovers a submitted report by its own ID after another tab edits the same scene", async () => {
+  const { scope, messages, practiceId } = pendingReport();
+  saveConversationDraft(scope, { practiceId: "parallel", input: "A different question",
+    inputMode: "text", messages: [], marked: [] });
+  const view = mount(practiceId);
+  await waitFor(() => expect(api.postSession).toHaveBeenCalledWith(expect.objectContaining({
+    client_session_id: practiceId, messages,
+  })));
+  await screen.findByRole("heading", { name: "Nice work" });
+  view.unmount();
+  expect(readConversationDraft(scope)?.input).toBe("A different question");
+  expect(JSON.stringify(localStorage)).not.toContain("How much for a wheel?");
+});
+
+it("does not resubmit a discarded report from memory on Forward navigation", async () => {
+  const { custom, messages, practiceId } = pendingReport();
+  useSession.getState().setSession("custom", messages, practiceId, [], custom);
+  api.postSession.mockRejectedValueOnce(new Error("offline"));
+  const first = mount(practiceId);
+  await screen.findByRole("button", { name: "重试保存" });
+  first.unmount();
+  const back = render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+    <ConversationResume id="custom" custom={custom}>{() => <div>New conversation</div>}</ConversationResume>
+  </MemoryRouter>);
+  await userEvent.click(screen.getByRole("button", { name: "放弃本次" }));
+  back.unmount();
+  mount(practiceId);
+  expect(screen.getByText("还没有可复盘的对话")).toBeVisible();
+  expect(api.postFeedback).toHaveBeenCalledOnce();
+  expect(api.postSession).toHaveBeenCalledOnce();
+  expect(latestReport(practiceId)).toBeNull();
+});
+
+it("recovers only the current owner's pending report after refresh and drops its transcript after acknowledgement", async () => {
+  const { scope, messages, custom, practiceId, marked } = pendingReport();
+  setToken(token("other-version"));
+  const wrong = mount(practiceId);
+  expect(screen.getByText("还没有可复盘的对话")).toBeVisible();
+  expect(api.postFeedback).not.toHaveBeenCalled();
+  wrong.unmount();
+  setToken(token("report-owner"));
+  useCustomScene.getState().setScene({ ...custom, title: "Other" });
+  // The API omits the client receipt once a session has a score.
+  const saved = { ...feedback, id: 912, client_session_id: null, created_at: "2026-12-12T10:49:02.000123",
+    scenario_id: "custom", custom, messages, corrections: marked };
+  api.postSession.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(saved);
+  const first = mount(practiceId);
+  const retry = await screen.findByRole("button", { name: "重试保存" });
+  expect(screen.getByText("用到了收藏的表达")).toBeVisible();
+  expect(api.postFeedback).toHaveBeenCalledWith("custom", messages, expect.any(AbortSignal), custom);
+  expect(readConversationDraft(scope)?.practiceId).toBe(practiceId);
+  await userEvent.click(retry);
+  await waitFor(() => expect(readConversationDraft(scope)).toBeNull());
+  expect(api.postSession.mock.calls[1]).toEqual(api.postSession.mock.calls[0]);
+  expect(api.postSession.mock.calls[0][0]).toMatchObject({ client_session_id: practiceId, messages, corrections: marked, custom });
+  first.unmount();
+  expect(JSON.stringify(sessionStorage)).not.toContain("How much for a wheel?");
+  api.getSession.mockResolvedValueOnce(saved);
+  const refreshed = mount(practiceId);
+  await screen.findByRole("heading", { name: "Nice work" });
+  expect(api.getSession).toHaveBeenCalledWith(912, expect.any(AbortSignal), saved.created_at);
+  expect(api.postFeedback).toHaveBeenCalledOnce();
+  expect(api.postSession).toHaveBeenCalledTimes(2);
+  refreshed.unmount();
+  setToken(token("other-version"));
+  setToken(token("report-owner"));
+  mount(practiceId);
+  expect(screen.getByText("还没有可复盘的对话")).toBeVisible();
+  expect(api.getSession).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { id: 872 }, { created_at: "2026-12-12T10:49:02.000124" },
+  { client_session_id: "different" }, { client_session_id: null, overall: null },
+])("rejects a refreshed report whose saved identity changed: %j", async changed => {
+  setToken(token("alias-owner"));
+  useSession.getState().clear();
+  const practiceId = `alias-${sequence}`;
+  const createdAt = "2026-12-12T10:49:02.000123";
+  rememberReport(practiceId, { id: 871, createdAt });
+  api.getSession.mockResolvedValueOnce({
+    ...feedback, scenario_id: "cafe", id: 871, created_at: createdAt, client_session_id: practiceId,
+    messages: [{ role: "user", content: "Private message" }], ...changed,
+  });
+  mount(practiceId);
+  expect(await screen.findByText("暂时无法打开这次对话。")).toBeVisible();
+  expect(api.postFeedback).not.toHaveBeenCalled();
+  expect(api.postSession).not.toHaveBeenCalled();
+  expect(latestReport(practiceId)).toBeNull();
+});
+
+it.each(["accepted", "deleted"])("clears the matching checkpoint after a late %s receipt", async outcome => {
+  const { scope, practiceId } = pendingReport();
+  let finish!: () => void;
+  api.postSession.mockReturnValueOnce(new Promise((resolve, reject) => {
+    finish = () => outcome === "accepted" ? resolve({ id: 9 }) :
+      reject(Object.assign(new Error("removed"), { code: "practice_record_deleted" }));
+  }));
+  const first = mount(practiceId);
+  await waitFor(() => expect(api.postSession).toHaveBeenCalledOnce());
+  first.unmount();
+  expect(readConversationDraft(scope)?.practiceId).toBe(practiceId);
+  await act(async () => finish());
+  expect(readConversationDraft(scope)).toBeNull();
+});
+
 it("saves the scene from the conversation even when a different custom scene is now active", async () => {
   const original = { title: "Bike repair", title_zh: "修自行车", partner_role: "Mechanic", goal: "Get a price",
     persona: "Repair bikes", opening_line: "What's broken?" };
@@ -40,6 +169,26 @@ it("saves the scene from the conversation even when a different custom scene is 
   await screen.findByRole("heading", { name: "Nice work" });
   await waitFor(() => expect(api.postSession).toHaveBeenCalledWith(expect.objectContaining({ scenario_id: "custom", custom: original })));
   expect(api.postFeedback).toHaveBeenCalledWith("custom", expect.any(Array), expect.any(AbortSignal), original);
+  expect(document.querySelector("a button")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "再来一局" }));
+  expect(useCustomScene.getState().scene).toEqual(original);
+});
+
+it("restores the historical scene even when the active scene is missing", async () => {
+  const custom = { title: "Bike repair", title_zh: "修自行车", partner_role: "Mechanic", goal: "Get a price",
+    persona: "Repair bikes", opening_line: "What's broken?" };
+  api.getSession.mockResolvedValueOnce({ ...feedback, id: 18, scenario_id: "custom", custom,
+    messages: [{ role: "user", content: "How much is a wheel?" }] });
+  openSaved();
+  await userEvent.click(await screen.findByRole("button", { name: "再来一局" }));
+  expect(useCustomScene.getState().scene).toEqual(custom);
+});
+
+it("counts a saved phrase only in the learner's own words", async () => {
+  useSession.getState().setSession("cafe", [{ role: "assistant", content: "Tea?" },
+    { role: "user", content: "A latte for the team." }], "expression-" + sequence, [], null, "tea");
+  mount();
+  expect(await screen.findByText("这次还没用到原表达")).toBeVisible();
 });
 
 it("keeps a marked learner sentence in the report and saved session even when the AI lists no fixes", async () => {

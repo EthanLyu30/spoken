@@ -29,6 +29,7 @@
 .wordbag-hero h1 span { display: block; }
 .wordbag-plan { min-width: 0; }
 .wordbag-scope { color: var(--muted); font-size: .875rem; margin-bottom: 10px; overflow-wrap: anywhere; }
+.wordbag-resume { min-height: 44px; margin-bottom: 6px; font-size: .875rem; }
 .wordbag-queue-actions, .wordbag-learn-controls {
   display: flex;
   align-items: center;
@@ -40,11 +41,16 @@
 .wordbag-queue-actions .ui-button span { background: #fff3; }
 .wordbag-plan-links { display: flex; gap: 4px 16px; flex-wrap: wrap; margin-top: 6px; }
 .wordbag-plan-links .ui-link { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; font-size: .8125rem; }
+.wordbag-batch-size { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-size: .8125rem; }
+.wordbag-batch-size select { min-height: 44px; padding-inline: 2px; color: var(--ink); background: transparent; font-weight: 700; }
 .wordbag-artwork { position: relative; isolation: isolate; overflow: hidden; min-height: 205px; background: #f8f2e9; }
 .wordbag-artwork-compact { min-height: 155px; }
 .wordbag-art-image { position: absolute; inset: 0; background: center 55% / cover no-repeat var(--wordbag-art); animation: wordbag-image-in 700ms ease-out both, wordbag-art-drift 12s ease-in-out infinite alternate; }
 .wordbag-artwork[data-paused="true"] .wordbag-art-image { animation-play-state: running, paused; }
-.wordbag-art-atlas { inset: 50% 0 auto; min-height: 100%; aspect-ratio: 3 / 2; transform: translateY(-50%); background-size: 300% 300%; background-position: var(--wordbag-position); }
+.wordbag-art-atlas { inset: 50% 0 auto; min-height: 100%; aspect-ratio: 3 / 2; transform: translateY(-50%); }
+@media (max-width: 405px) and (max-resolution: 1dppx) {
+  .wordbag-art-atlas { background-image: var(--wordbag-small-art); }
+}
 .wordbag-artwork .rehearsal-air { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .wordbag-art-motion {
   position: absolute;
@@ -134,6 +140,32 @@
 .wordbag-library-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-bottom: 15px; }
 .wordbag-library-tools h2 { font-size: clamp(1.25rem, 2.6vw, 1.85rem); font-weight: 800; overflow-wrap: anywhere; }
 .wordbag-library-tools h2 small { margin-inline-start: 6px; color: var(--muted); font-size: .8rem; font-weight: 500; white-space: nowrap; }
+.wordbag-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  padding-inline-start: 14px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.wordbag-search:focus-within { border-color: var(--coral-deep); }
+.wordbag-search input { flex: 1; min-width: 0; min-height: 44px; font-size: .875rem; background: transparent; color: var(--ink); }
+.wordbag-search input::-webkit-search-cancel-button { display: none; }
+.wordbag-search button { display: grid; place-items: center; width: 44px; min-height: 44px; color: var(--coral-deep); }
+.wordbag-pagination { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 18px; color: var(--muted); font-size: .875rem; }
+.wordbag-pagination button { min-height: 44px; font-size: .8125rem; }
+@media (min-width: 1000px) {
+  .wordbag-library-tools:has(.wordbag-search) { grid-template-columns: minmax(0, 1fr) minmax(245px, 42%) auto; }
+  .wordbag-search { grid-column: 2; grid-row: 1; }
+}
+@media (max-width: 680px) {
+  .wordbag-search input { font-size: 1rem; }
+}
 .wordbag-composer { margin-bottom: 15px; }
 .wordbag-composer .wordbag-add { margin-bottom: 2px; gap: 5px; }
 .wordbag-composer .wordbag-add input { min-height: 44px; font-size: 1rem; }
@@ -286,6 +318,8 @@
 .wordbag-check-rating { color: #755025; background: #f6e9d9; border-radius: 999px; padding: 3px 10px; font-weight: 750; }
 .wordbag-check-rating[data-rating="true"] { color: #236746; background: #e5efe3; }
 .wordbag-check-rating[data-rating="false"] { color: var(--coral-deep); background: #fae8df; }
+.wordbag-summary { display: flex; flex-wrap: wrap; gap: 8px 22px; justify-content: center; padding: 12px 18px; border-radius: 16px; background: #faf6ee; color: var(--ink); font-size: .9375rem; font-weight: 700; }
+.wordbag-summary small { display: block; margin-top: 3px; color: var(--muted); font-weight: 500; }
 .wordbag-review-dates { width: min(100%, 520px); text-align: left; overflow-wrap: anywhere; }
 .wordbag-review-dates li { padding: 8px 0; border-top: 1px solid var(--border); }
 .wordbag-review-output .wordbag-reference { color: var(--ink); font-size: 16px; margin-top: 4px; }

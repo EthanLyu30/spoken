@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { savedExpressions } from "../lib/wordOrigin";
 import { Check, RefreshCw, Search, Sparkles, Volume2 } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
 import { InteractiveEnglishText } from "../components/dictionary/InteractiveEnglishText";
@@ -63,8 +65,8 @@ export default function Daily() {
   const ensureLoaded = useWords((s) => s.ensureLoaded);
   const collect = useWords((s) => s.collect);
   const removeWord = useWords((s) => s.remove);
-  const savedIds = useMemo(
-    () => new Map(words.map((w) => [w.text, w.id])),
+  const savedWords = useMemo(
+    () => savedExpressions(words, "daily"),
     [words],
   );
 
@@ -91,9 +93,10 @@ export default function Daily() {
   }
 
   function toggleSave(q: Line) {
-    const existingId = savedIds.get(q.text);
-    if (existingId !== undefined) {
-      removeWord(existingId);
+    const existing = savedWords.get(q.text);
+    if (existing === null) return;
+    if (existing !== undefined) {
+      removeWord(existing);
       return;
     }
     const src = sourceOf(q);
@@ -213,22 +216,24 @@ export default function Daily() {
                   >
                     <Volume2 className="h-3.5 w-3.5" /> 朗读
                   </button>
-                  <button
+                  {savedWords.get(q.text) === null ? (
+                    <Link className="ui-link text-xs" to="/words">在生词本管理</Link>
+                  ) : <button
                     type="button"
                     onClick={() => toggleSave(q)}
                     title={
-                      savedIds.has(q.text) ? "再次点击取消收藏" : "收藏到生词本"
+                      savedWords.has(q.text) ? "再次点击取消收藏" : "收藏到生词本"
                     }
                     className={cn(
                       "inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold shadow-soft transition-transform hover:-translate-y-0.5",
-                      savedIds.has(q.text)
+                      savedWords.has(q.text)
                         ? "bg-leaf/15 text-leaf-deep"
                         : "border border-border bg-surface text-ink",
                     )}
                   >
                     <Check className="h-3.5 w-3.5" />{" "}
-                    {savedIds.has(q.text) ? "已收藏" : "收藏"}
-                  </button>
+                    {savedWords.has(q.text) ? "已收藏" : "收藏"}
+                  </button>}
                   <PronounceButton text={q.text} />
                   {!fromAi && (
                     <a

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import {
   Award,
@@ -20,7 +20,6 @@ import { BottomNav } from "../components/BottomNav";
 import { Ring } from "../components/ui/Ring";
 import type { EChartsOption } from "echarts";
 import { type PracticeRecord } from "../lib/api";
-import { EChart } from "../components/EChart";
 import {
   listBrowserVoices,
   primeBrowserVoices,
@@ -39,6 +38,8 @@ import { cn } from "../lib/utils";
 import { useProfileData } from "../hooks/useProfileData";
 import AccountSettings from "../components/AccountSettings";
 import { ProfileNavigation } from "../components/ProfileNavigation";
+
+const EChart = lazy(() => import("../components/EChart").then(module => ({ default: module.EChart })));
 
 export default function Profile() {
   const [search] = useSearchParams();
@@ -486,7 +487,7 @@ function VoiceSettings() {
       <button
         type="button"
         onClick={preview}
-        className="inline-flex items-center gap-1.5 rounded-full bg-coral px-5 py-2.5 text-sm font-bold text-primary-fg shadow-pop transition-transform active:translate-y-0.5 disabled:opacity-60"
+        className="inline-flex items-center gap-1.5 rounded-full bg-coral-deep px-5 py-2.5 text-sm font-bold text-primary-fg shadow-pop transition-transform active:translate-y-0.5 disabled:opacity-60"
       >
         {previewing ? (
           <Loader2 className="h-4 w-4 animate-spin" />
@@ -593,6 +594,7 @@ function PracticeHistory({ records, pending, unavailable }: { records: PracticeR
           an Interview」，这里就会出现你的成长曲线。
         </p>
       ) : (
+        <Suspense fallback={<p role="status" className="py-4 text-sm text-muted">正在加载趋势图…</p>}>
         <div className="mt-2 space-y-4">
           {pron.length > 0 && (
             <div>
@@ -619,6 +621,7 @@ function PracticeHistory({ records, pending, unavailable }: { records: PracticeR
             </div>
           ))}
         </div>
+        </Suspense>
       )}
     </section>
   );

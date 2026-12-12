@@ -6,12 +6,13 @@ import { clearToken } from "../lib/authToken";
 import { rotateClientId } from "../lib/clientId";
 import { useWords } from "../store/words";
 import { WordReviewDeck } from "./WordReviewDeck";
+import { playCafeChime, useRewardEquipped } from "../lib/rewards";
 
 vi.mock("../lib/api", async importOriginal => ({
   ...await importOriginal<typeof import("../lib/api")>(), getWords: vi.fn(), reviewWord: vi.fn(),
   checkWordTranslation: vi.fn(),
 }));
-vi.mock("../lib/rewards", () => ({ playCafeChime: vi.fn(), useRewardEquipped: () => false }));
+vi.mock("../lib/rewards", () => ({ playCafeChime: vi.fn(), useRewardEquipped: vi.fn(() => false) }));
 
 const word: Word = { id: 1, text: "completely new", meaning: "全新的", example: "", kind: "phrase",
   scenario_id: "", mastered: false, created_at: "2026-11-25T10:00:00.000001" };
@@ -36,7 +37,7 @@ it("offers the rule-based suggestion without saving and applies the learner's ch
   expect(screen.getByText("建议：熟悉")).toBeVisible();
   expect(review).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "标记为模糊" }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String), undefined, "first");
 });
 
 it("runs guided output before the next schedule and preserves the box when familiarity overrides a miss", async () => {
@@ -51,7 +52,7 @@ it("runs guided output before the next schedule and preserves the box when famil
   await user.click(screen.getByRole("button", { name: "稍后再练" }));
   expect(screen.getByText("建议：遗忘")).toBeVisible();
   await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early");
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), "early", "missed");
 });
 
 it("repeats a missed expression immediately and saves a second unaided success as uncertain once", async () => {
@@ -64,7 +65,7 @@ it("repeats a missed expression immediately and saves a second unaided success a
   expect(review).not.toHaveBeenCalled();
   await user.type(screen.getByRole("textbox", { name: "输入英文" }), word.text + "{Enter}");
   await user.click(screen.getByRole("button", { name: "标记为模糊" }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, "uncertain", expect.any(String), undefined, "second");
   expect(screen.getByText("模糊")).toBeVisible();
 });
 
@@ -111,11 +112,27 @@ it("keeps a wrong answer unaided on the immediate retry", async () => {
   expect(review).not.toHaveBeenCalled();
   await user.type(input, "a different expression{Enter}");
   expect(await screen.findByText(/立即再试/)).toBeVisible();
-  expect(checkWordTranslation).toHaveBeenCalledExactlyOnceWith(word.id, "a different expression", expect.any(AbortSignal), word.created_at);
+  expect(checkWordTranslation).toHaveBeenCalledExactlyOnceWith(word.id, "a different expression", expect.any(AbortSignal), word.created_at, word.meaning);
   expect(input).toHaveFocus();
   expect(input).toHaveValue("");
   expect(screen.queryByText(word.text)).not.toBeInTheDocument();
   expect(review).not.toHaveBeenCalled();
+});
+
+it("stops grading a changed prompt and offers to reopen the current list", async () => {
+  vi.mocked(checkWordTranslation).mockRejectedValueOnce(new ApiError("题面已更新", 409, "word_changed"));
+  const updated = { ...word, meaning: "崭新的" };
+  vi.mocked(getWords).mockResolvedValue([updated]);
+  const user = userEvent.setup();
+  const close = vi.fn();
+  render(<WordReviewDeck deck={[word]} mode="translate" review={useWords.getState().review} onDone={close} />);
+  await user.type(screen.getByLabelText("输入英文"), "brand new{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("已更新");
+  expect(screen.queryByRole("button", { name: "检查答案" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "回到列表" }));
+  expect(close).toHaveBeenCalledOnce();
+  expect(useWords.getState().words).toEqual([updated]);
+  expect(reviewWord).not.toHaveBeenCalled();
 });
 
 it("keeps the answer and the first attempt when checking is temporarily unavailable", async () => {
@@ -130,7 +147,47 @@ it("keeps the answer and the first attempt when checking is temporarily unavaila
   expect(review).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "检查答案" }));
   await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
-  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String));
+  expect(review).toHaveBeenCalledExactlyOnceWith(word, true, expect.any(String), undefined, "first");
+});
+
+it("distinguishes independent, guided and deferred recall and repeats only weak cards without rating twice", async () => {
+  vi.mocked(useRewardEquipped).mockReturnValue(true);
+  const user = userEvent.setup();
+  const review = vi.fn().mockResolvedValue(undefined);
+  const guided = { ...word, id: 2, text: "cake", meaning: "蛋糕" };
+  const deferred = { ...word, id: 3, text: "juice", meaning: "果汁" };
+  const deck = [word, guided, deferred];
+  useWords.setState({ words: deck });
+  render(<WordReviewDeck deck={deck} mode="translate" review={review} onDone={vi.fn()} />);
+  await user.type(screen.getByLabelText("输入英文"), word.text + "{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "带提示练习" }));
+  await user.type(screen.getByLabelText("补全空白"), "ake{Enter}");
+  await user.type(screen.getByLabelText("输入完整英文"), "cake{Enter}");
+  await user.click(screen.getByRole("button", { name: "标记为熟悉" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  await user.click(screen.getByRole("button", { name: "想不起来" }));
+  await user.click(screen.getByRole("button", { name: "带提示练习" }));
+  await user.click(screen.getByRole("button", { name: "稍后再练" }));
+  await user.click(screen.getByRole("button", { name: "标记为遗忘" }));
+  await user.click(screen.getByRole("button", { name: "下一条" }));
+  expect(screen.getByText(/独立答对 1/)).toBeVisible();
+  expect(screen.getByText(/提示后答对 1/)).toBeVisible();
+  expect(screen.getByText(/未答对 1/)).toBeVisible();
+  expect(review.mock.calls.map(call => call[4])).toEqual(["first", "guided", "missed"]);
+  await user.click(screen.getByRole("button", { name: /再练待加强.*2/ }));
+  vi.mocked(playCafeChime).mockClear();
+  for (const item of [guided, deferred]) {
+    expect(playCafeChime).not.toHaveBeenCalled();
+    expect(screen.getByText(item.meaning)).toBeVisible();
+    await user.type(screen.getByLabelText("输入英文"), item.text + "{Enter}");
+    await user.click(screen.getByRole("button", { name: "下一条" }));
+  }
+  expect(screen.getByText("复习完成！")).toBeVisible();
+  expect(playCafeChime).toHaveBeenCalledOnce();
+  expect(review).toHaveBeenCalledTimes(3);
 });
 
 it("does not reveal the reference when a retest rating cannot be saved", async () => {

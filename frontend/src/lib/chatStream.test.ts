@@ -11,6 +11,12 @@ function response(parts: string[], type = "text/event-stream") {
 }
 
 describe("chat stream completion", () => {
+  it.each([422, 429, 503])("retains HTTP status %i for the caller's retry decision", async status => {
+    const onText = vi.fn();
+    await expect(readChatStream(new Response("private detail", { status }), onText)).rejects.toMatchObject({ status });
+    expect(onText).not.toHaveBeenCalled();
+  });
+
   it("assembles UTF-8 deltas only after an explicit completion event", async () => {
     const seen: string[] = [];
     const result = await readChatStream(response([

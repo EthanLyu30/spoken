@@ -7,7 +7,7 @@ import { PracticeRewardCatalog } from "../components/PracticeRewardCatalog";
 import { ProfileNavigation } from "../components/ProfileNavigation";
 import { RewardAvatar } from "../components/RewardAvatar";
 import { useRewardWallet, type WeeklyGoal } from "../hooks/useRewardWallet";
-import { rewardDetails, useRewardEquipped } from "../lib/rewards";
+import { rewardDetails } from "../lib/rewards";
 import { useAuth } from "../store/auth";
 import "./RewardShop.css";
 
@@ -21,7 +21,7 @@ const shortDay = (value: string) => value.slice(5).replace("-", "/");
 export default function RewardShop() {
   const { generation, wallet, pending, notice, error, refresh, change } = useRewardWallet();
   const user = useAuth(s => s.user);
-  const scarf = useRewardEquipped("pip-scarf");
+  const scarf = wallet?.equipment?.includes("pip-scarf");
   const { hash } = useLocation();
   const weekly = wallet?.weekly;
   const weekStart = weekly?.starts_on;

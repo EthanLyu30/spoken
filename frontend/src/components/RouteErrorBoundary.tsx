@@ -1,12 +1,37 @@
-import { Component, type PropsWithChildren } from "react";
+import { Component, Suspense, useEffect, type PropsWithChildren, type ReactNode } from "react";
+import { sampleNavigation } from "../lib/pageQuality";
+import { reportTiming } from "../lib/telemetry";
 
-export class RouteErrorBoundary extends Component<PropsWithChildren, { failed: boolean }> {
+export function RouteLoaded({ onReady }: { onReady: () => void }) {
+  useEffect(onReady, [onReady]);
+  return null;
+}
+
+export class RouteErrorBoundary extends Component<PropsWithChildren<{ fallback?: ReactNode }>, { failed: boolean }> {
   override state = { failed: false };
+  private readonly started = performance.now();
+  private reported = false;
+
+  private finish = (outcome: "ok" | "error") => {
+    if (this.reported) return;
+    this.reported = true;
+    if (sampleNavigation) reportTiming("page.load", performance.now() - this.started, { outcome });
+  };
+
+  private ready = () => this.finish("ok");
+
+  override componentDidCatch() {
+    this.finish("error");
+    reportTiming("page.error", 0, { outcome: "error" });
+  }
 
   static getDerivedStateFromError() { return { failed: true }; }
 
   override render() {
-    if (!this.state.failed) return this.props.children;
+    if (!this.state.failed) return <Suspense fallback={this.props.fallback}>
+      {this.props.children}
+      <RouteLoaded onReady={this.ready} />
+    </Suspense>;
     return (
       <main role="alert" className="mx-auto max-w-xl px-6 py-16 text-center">
         <h1 className="font-display text-2xl font-semibold text-ink">页面暂时没有加载出来</h1>

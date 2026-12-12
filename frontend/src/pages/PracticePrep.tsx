@@ -242,7 +242,8 @@ function Prep({ scenarioId, focusId }: { scenarioId: string; focusId: string | n
     </section>
   );
   return <SceneRehearsal scenarioId={scenarioId} customScene={custom} title={title} goal={goal} icon={SceneIcon} minutes={scenario?.minutes}
-    cueHeading={cueHeading} library={library} examples={snapshot?.examples ?? []} practiceUrl={practiceUrl}>
+    cueHeading={cueHeading} library={library} examples={snapshot?.examples ?? []} practiceUrl={practiceUrl}
+    expression={snapshot?.practice_expression}>
     {focusSection}
   </SceneRehearsal>;
 }

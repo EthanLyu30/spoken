@@ -56,7 +56,7 @@ it("does not roll an old-owner failed removal into the new owner's word bag", as
   const old = deferred<void>();
   api.deleteWord.mockReturnValue(old.promise);
   useWords.setState({ words: [word(1)] });
-  useWords.getState().remove(1);
+  useWords.getState().remove(word(1));
   useWords.getState().reset();
   useWords.setState({ words: [word(2)] });
   old.reject(new Error("offline"));

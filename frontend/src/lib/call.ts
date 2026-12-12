@@ -6,7 +6,7 @@
  * Resilience: the AudioContext is kept resumed, the mic is re-acquired if its
  * track drops, and each turn has one bounded complete-recording recovery.
  */
-import { flatten, floatToPcm16, resampleTo16k } from "./recorder";
+import { flatten, floatToPcm16, measureMicStart, resampleTo16k } from "./recorder";
 import { openAsrStream, type AsrStream } from "./asrStream";
 import { createCaptureProcessor, type CaptureProcessor } from "./audioCapture";
 import { bindInteraction, newInteractionId, reportTiming } from "./telemetry";
@@ -79,7 +79,7 @@ const BARGE_IN_MS = 240;
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
+export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): Promise<VoiceCall> {
   const identityGeneration = getAuthGeneration();
   const lifetime = new AbortController();
   let keepAlive: ReturnType<typeof setInterval> | undefined;
@@ -486,14 +486,22 @@ export async function startVoiceCall(cb: CallCallbacks): Promise<VoiceCall> {
   }
   // Installed before microphone acquisition; a late grant must release tracks
   // even when React has not yet cleaned up the old call component.
-  unsubscribeIdentity = subscribeAuthGeneration(() => end());
+  const cancel = () => end();
+  unsubscribeIdentity = subscribeAuthGeneration(cancel);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
   // Initial setup (errors propagate to the caller, which shows a hint).
   try {
-    if (!(await acquireMic()) || !(await buildGraph())) throw new DOMException("Call cancelled", "AbortError");
+    await measureMicStart(async () => {
+      if (!(await acquireMic()) || !(await buildGraph())) throw new DOMException("Call cancelled", "AbortError");
+    }, lifetime.signal);
   } catch (error) {
     end();
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
   }
+  assertAuthGeneration(identityGeneration, lifetime.signal);
   cb.onPhase("listening");
   assertAuthGeneration(identityGeneration, lifetime.signal);
 

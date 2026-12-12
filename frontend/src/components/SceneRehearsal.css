@@ -35,7 +35,6 @@
 .rehearsal-stage[data-weather="rain"] .rehearsal-backdrop { filter: saturate(.73) brightness(.89) contrast(.97); }
 .rehearsal-atlas {
   inset: auto auto 0 -4%; width: 108%; height: auto; aspect-ratio: 3 / 2;
-  background-size: 300% 300%; background-repeat: no-repeat;
 }
 .rehearsal-marker {
   position: absolute; z-index: 3; bottom: 11%; transform: translateX(-50%);
@@ -127,6 +126,9 @@ button.rehearsal-motion:hover { color: var(--coral-deep); }
 .rehearsal-history { margin-top: 18px; }
 .rehearsal-history h3 { font-size: 1rem; font-weight: 750; }
 .rehearsal-start { display: flex; justify-content: flex-end; margin-top: clamp(13px,2vh,24px); }
+.scene-expression-option { display: flex; align-items: baseline; gap: 10px; padding: 14px 2px 0; color: var(--muted); cursor: pointer; }
+.scene-expression-option input { accent-color: var(--coral-deep); }
+.scene-expression-option strong { display: block; color: var(--ink); font-size: 1.05rem; overflow-wrap: anywhere; }
 .rehearsal-start .coaching-primary { min-height: 45px; font-size: 15px; padding: 10px 19px; gap: 10px; }
 .rehearsal-start svg { width: 1.15em; height: 1.15em; }
 @keyframes rehearsal-breathe { 0%,100% { transform: rotate(-2deg); } 55% { transform: translateY(-3px) rotate(1deg) scale(1,1.025); } }

@@ -35,7 +35,8 @@ interface PronunciationDiagnostic {
 type Operation = typeof ASR_OPERATIONS[number] | "speech.first_audio" | "speech.playback" | "speech.complete" | "voice.first_audio" | "voice.complete"
   | "chat.first_text" | "chat.complete" | "chat.tail" | "speech.request_to_audio"
   | "speech.voice_resolution" | "speech.final_text_to_audio" | "speech.native_start" | "speech.native_end" | "speech.cloud_fetch" | "speech.play_start"
-  | "pronunciation.click_to_result" | "pronunciation.stop_to_result";
+  | "pronunciation.click_to_result" | "pronunciation.stop_to_result"
+  | "page.lcp" | "page.cls" | "page.inp" | "page.load" | "page.error" | "mic.start";
 type Engine = "local" | "xfyun" | "browser" | "unknown";
 export type Transport = "direct" | "relay" | "buffered" | "local" | "unknown";
 const VOICE_AVAILABILITY = ["unsupported", "empty_list", "no_english_voice", "lookup_failed"] as const;
@@ -123,7 +124,7 @@ async function deliverTiming(sample: { operation: Operation; outcome: string }, 
       status = (await sendTiming(fetcher, payload))?.status;
     } finally { deferredAsrRetries--; }
   }
-  if (status !== 422) return;
+  if (status !== 422 || sample.operation.startsWith("page.") || sample.operation === "mic.start") return;
   const previousCompletion = Object.fromEntries(Object.entries(diagnostics).filter(([key]) => !SPEECH_FAILURE_DETAIL_FIELDS.has(key)));
   if (Object.keys(previousCompletion).length < Object.keys(diagnostics).length) {
     status = (await sendTiming(fetcher, { ...sample, ...previousCompletion, ...(eventId ? { event_id: eventId } : {}) }))?.status;
@@ -152,6 +153,7 @@ async function deliverTiming(sample: { operation: Operation; outcome: string }, 
 
 /** Best effort and deliberately unauthenticated: no content or identity payload. */
 export function reportTiming(operation: Operation, durationMs: number, options: {
+  layoutShift?: number;
   outcome?: "ok" | "error" | "timeout" | "cancelled"; engine?: Engine; transport?: Transport; interactionId?: string;
   reason?: NativeDiagnostic["reason"] | NativeEndDiagnostic["reason"];
   playback_started?: boolean;
@@ -161,6 +163,11 @@ export function reportTiming(operation: Operation, durationMs: number, options: 
   const maxDuration = operation === "speech.native_end" ? 3_600_000 : 300_000;
   if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > maxDuration) return;
   const diagnostics: Record<string, unknown> = {};
+  if (operation === "page.cls") {
+    const shift = options.layoutShift;
+    if (shift === undefined || !Number.isFinite(shift) || shift < 0 || shift > 1000) return;
+    diagnostics.layout_shift = shift;
+  }
   if (operation.startsWith("asr.")) {
     if (options.asr_reason && ASR_REASONS.includes(options.asr_reason)) diagnostics.asr_reason = options.asr_reason;
     if (typeof options.provider_code === "number" && Number.isInteger(options.provider_code) &&

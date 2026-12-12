@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { beginOwnerTransition, completeOwnerTransition, flushPendingWrites, patchWordTopicGroup, postSession, retryPendingOwnerWrites } from "./api";
+import { beginOwnerTransition, completeOwnerTransition, flushPendingWrites, patchWordTopicGroup, postSession, prepareWordTranslation, retryPendingOwnerWrites, savePractice } from "./api";
+import { initializeAuthSync } from "./authSync";
+import { CLIENT_ID_KEY } from "./clientId";
 import { clearToken, setToken } from "./authToken";
 import { progressGeneration } from "./progressCache";
 import { changeSceneCues } from "./sceneCuesApi";
@@ -22,6 +24,31 @@ afterEach(() => {
   clearToken();
   localStorage.clear();
   vi.unstubAllGlobals();
+});
+
+it("stops a late interview write when the durable guest changed before its storage event", async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+  localStorage.setItem(CLIENT_ID_KEY, "guest-a");
+  const cleanup = initializeAuthSync();
+  try {
+    localStorage.setItem(CLIENT_ID_KEY, "guest-b");
+    await expect(savePractice("interview", 4, "Travel", "Guest A answers")).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher.mock.calls.some(([path]) => String(path).endsWith("/practice"))).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
+it("does not let an abandoned prompt prevent guest registration", async () => {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+    init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+  })));
+  const pending = prepareWordTranslation(3, "2026-12-12T01:02:03", controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
 it("waits for an in-flight guest save before registration can switch identity", async () => {

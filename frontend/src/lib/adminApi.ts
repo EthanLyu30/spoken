@@ -49,6 +49,14 @@ export interface AdminSampleCoverage {
   newest_at: string | null;
 }
 export interface AdminOverview {
+  rate_limited?: number;
+  loop_lag_max_ms?: number | null;
+  review_writes?: { attempts: number; failed: number };
+  page_quality?: {
+    lcp_p75_ms: number | null; inp_p75_ms: number | null; cls_p75: number | null;
+    route: { attempts: number; failed: number };
+    mic: { attempts: number; failed: number };
+  };
   coverage?: AdminSampleCoverage;
   asr_replays?: AdminAsrReplays;
   feedback_pool?: { count: number; errors: number; timeouts: number };

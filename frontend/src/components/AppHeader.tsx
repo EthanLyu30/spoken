@@ -20,8 +20,9 @@ export function AppHeader() {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const user = useAuth((s) => s.user);
-  const withScarf = useRewardEquipped("pip-scarf");
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const hasWallet = pathname === "/" || (pathname === "/me" && new URLSearchParams(search).get("tab") === "shop");
+  const withScarf = useRewardEquipped("pip-scarf", true, !hasWallet);
   return (
     <header className="app-header print:hidden">
       <div className="app-header-inner">

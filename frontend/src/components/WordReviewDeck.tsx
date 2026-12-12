@@ -1,30 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { Volume2 } from "lucide-react";
-import { checkWordTranslation, prepareWordTranslation, type ReviewChoice, type TranslationGrade, type Word, type WordReviewActivity } from "../lib/api";
+import { checkWordTranslation, prepareWordTranslation, type ReviewChoice, type TranslationGrade, type Word, type WordRecall, type WordReviewActivity } from "../lib/api";
 import { getAuthGeneration } from "../lib/authToken";
-import { isLearningWord, matchesReviewAnswer, reviewDueAt, reviewModeForWord, reviewModeLabels, reviewPrompt, usableReviewTranslation, type ReviewMode } from "../lib/wordReview";
+import { isLearningWord, matchesReviewAnswer, reviewModeForWord, reviewModeLabels, reviewPrompt, usableReviewTranslation, type ReviewMode } from "../lib/wordReview";
 import { playCafeChime, useRewardEquipped } from "../lib/rewards";
 import { createPracticeId } from "../lib/sessionSave";
 import { speakText } from "../lib/speech";
 import { isWordReviewStale, useWords, type RetestFeedback } from "../store/words";
-import { Buddy } from "./Buddy";
+import { WordReviewSummary, type SavedRating } from "./WordReviewSummary";
 import { Button } from "./ui/Button";
 import { WordReviewContext } from "./WordReviewContext";
 import { WordBagArtwork } from "./WordBagArtwork";
 import { WordGuidedPractice } from "./WordGuidedPractice";
 
 const choiceText = (choice: ReviewChoice) => choice === "uncertain" ? "模糊" : choice ? "熟悉" : "遗忘";
-const dateLabel = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-
-export function ReviewDue({ word }: { word: Word }) {
-  if (!word.mastered && isLearningWord(word)) return <p className="wordbag-due">待学习 · 确认熟悉后安排复习</p>;
-  const due = reviewDueAt(word.due_at);
-  const label = word.mastered ? "已掌握" : !due || due.getTime() <= Date.now() ? "现在可练" : dateLabel.format(due);
-  return <p className="wordbag-due">下次复习 · {label}</p>;
-}
 
 type ReviewAction =
-  | { kind: "rating"; word: Word; choice: ReviewChoice; intentId: string; correction?: Feedback; keepBox?: true }
+  | ({ kind: "rating"; word: Word; intentId: string; correction?: Feedback; keepBox?: true } & SavedRating)
   | { kind: "skip"; word: Word }
   | { kind: "reinforce"; word: Word; correction?: RetestFeedback };
 type FailedAction = { action: ReviewAction; unavailable: boolean };
@@ -32,44 +24,47 @@ type Feedback = { title: string; detail?: string; choice?: ReviewChoice };
 type Assessment = { suggestion: ReviewChoice; feedback: Feedback };
 const gradeTitles: Record<TranslationGrade["verdict"], string> = { equivalent: "合理改写", partial: "意思接近，可以再改一处", different: "和题意有出入" };
 
-export function WordReviewDeck({ deck, mode, activity = "review", review, onDone, reinforcement = false, onReinforce,
-  onSkip, initialSecondTry = false, onFirstMiss, onRetestFeedbackContinue }: {
+export function WordReviewDeck({ deck, mode, activity = "review", review, onDone, nextCount, onContinue, reinforcement = false, onReinforce,
+  onSkip, initialSecondTry = false, onFirstMiss, onAdvance, onRetestFeedbackContinue }: {
   deck: Word[]; mode: ReviewMode; activity?: "learn" | "review" | "retest";
-  review: (word: Word, choice: ReviewChoice, intentId: string, activityOverride?: WordReviewActivity) => Promise<true | void>; onDone: () => void;
+  nextCount?: number; onContinue?: () => void;
+  review: (word: Word, choice: ReviewChoice, intentId: string, activityOverride?: WordReviewActivity, recall?: WordRecall) => Promise<true | void>;
+  onDone: () => void;
   reinforcement?: boolean; onReinforce?: (word: Word, feedback?: RetestFeedback) => Promise<true | void>;
   onSkip?: (word: Word) => Promise<void>;
-  initialSecondTry?: boolean; onFirstMiss?: () => void;
+  initialSecondTry?: boolean; onFirstMiss?: (index: number) => void; onAdvance?: (next: number) => void;
   onRetestFeedbackContinue?: () => void;
 }) {
   const learning = activity === "learn";
   const retesting = activity === "retest";
-  const savedWords = useWords(s => s.words);
   const confirmedReceipts = useWords(s => s.confirmedReviewReceipts);
   const chime = useRewardEquipped("cafe-chime");
   const [i, setI] = useState(0);
-  const [seen, setSeen] = useState<number | null>(null);
+  const [seen, setSeen] = useState<number | null>(initialSecondTry ? 0 : null);
   const [missed, setMissed] = useState<number[]>([]);
+  const [repeat, setRepeat] = useState<number[] | null>(null);
+  const [skipped, setSkipped] = useState(0);
   const [lastTwoAnswered, setLastTwoAnswered] = useState<number[]>([]);
   const [secondTry, setSecondTry] = useState(initialSecondTry);
   const [flipped, setFlipped] = useState(false);
   const [input, setInput] = useState("");
   const [checking, setChecking] = useState(false);
   const [gradingError, setGradingError] = useState("");
+  const [stalePrompt, setStalePrompt] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [assessment, setAssessment] = useState<Assessment | null>(null);
   const [guiding, setGuiding] = useState(false);
   const [translations, setTranslations] = useState<Map<string, string | null>>(() => new Map());
-  const [choices, setChoices] = useState<Map<number, ReviewChoice>>(() => new Map());
+  const [ratings, setRatings] = useState<Map<number, SavedRating>>(() => new Map());
   const [pending, setPending] = useState<Set<number>>(() => new Set());
   const [failed, setFailed] = useState<FailedAction[]>([]);
   const [retrying, setRetrying] = useState<number | null>(null);
   const resolved = useRef(false);
-  const guided = useRef(false);
+  const guided = useRef<"shown" | "done" | null>(null);
   const ratingCommitted = useRef(false);
   const mounted = useRef(true);
   const deckGeneration = useRef(getAuthGeneration());
   const stepLabel = useRef<HTMLParagraphElement>(null);
-  const completionTitle = useRef<HTMLHeadingElement>(null);
   const revealedAnswer = useRef<HTMLElement | null>(null);
   const answerInput = useRef<HTMLInputElement>(null);
   const checkRequest = useRef<AbortController | null>(null);
@@ -79,22 +74,22 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
   }, []);
   useEffect(() => {
     resolved.current = false;
-    const target = secondTry ? answerInput.current : stepLabel.current ?? completionTitle.current;
+    const target = secondTry ? answerInput.current : stepLabel.current;
     target?.focus({ preventScroll: true });
-  }, [i, seen, secondTry]);
+  }, [i, seen, secondTry, repeat]);
   useEffect(() => {
     if (!guiding && (flipped || feedback || assessment)) revealedAnswer.current?.focus();
   }, [flipped, feedback, assessment, guiding]);
   const inFollowup = reinforcement || i >= deck.length;
   // A missed expression can return only after at least two other answered cards.
   const cutoff = lastTwoAnswered.at(-2) ?? -1;
-  const followups = missed.filter(index => index < cutoff);
+  const followups = repeat ?? missed.filter(index => index < cutoff);
   const sourceIndex = i < deck.length ? i : followups[i - deck.length];
   const word = deck[sourceIndex];
   const wordId = word?.id;
   const wordText = word?.text;
   const createdAt = word?.created_at;
-  const translationKey = word && JSON.stringify([word.id, word.created_at, word.text]);
+  const translationKey = word && JSON.stringify([word.id, word.created_at, word.text, word.meaning]);
   const translation = translationKey === undefined ? undefined : translations.get(translationKey);
   const translationUnavailable = mode === "translate" && translation === null;
   const cardMode = word ? reviewModeForWord(word, translationUnavailable ? "cloze" : mode) : mode;
@@ -134,10 +129,11 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
     setFeedback(null);
     setAssessment(null);
     setGuiding(false);
-    guided.current = false;
+    guided.current = null;
     ratingCommitted.current = false;
     setInput("");
-    if (chime && i + 1 === deck.length + missed.filter(index => index < (answered.at(-2) ?? -1)).length) void playCafeChime();
+    const extraCount = repeat?.length ?? missed.filter(index => index < (answered.at(-2) ?? -1)).length;
+    if (chime && i + 1 === deck.length + extraCount) void playCafeChime();
     setI(i + 1);
   }
 
@@ -147,16 +143,16 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
       && action.word.id !== retrying && confirmedReceipts.has(action.intentId));
     if (!recovered.length) return;
     setFailed(items => items.filter(item => !recovered.includes(item)));
-    setChoices(items => {
+    setRatings(items => {
       const next = new Map(items);
-      for (const { action } of recovered) if (action.kind === "rating") next.set(action.word.id, action.choice);
+      for (const { action } of recovered) if (action.kind === "rating") next.set(action.word.id, action);
       return next;
     });
   }, [confirmedReceipts, failed, retrying, retesting]);
 
   function writeAction(action: ReviewAction) {
     if (action.kind === "rating") {
-      return action.keepBox ? review(action.word, action.choice, action.intentId, "early") : review(action.word, action.choice, action.intentId);
+      return review(action.word, action.choice, action.intentId, action.keepBox ? "early" : undefined, action.recall);
     }
     const request = action.kind === "skip" ? onSkip?.(action.word) : onReinforce?.(action.word, action.correction);
     return request ?? Promise.reject(new Error("Missing retest action"));
@@ -176,7 +172,7 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
       if (currentDeck()) {
         setFailed(items => items.filter(item => item.action !== action));
         if (action.kind === "rating") {
-          setChoices(items => new Map(items).set(id, action.choice));
+          setRatings(items => new Map(items).set(id, action));
         }
         if (retesting && onRetestFeedbackContinue && showFeedback && action.kind !== "skip" && action.correction) {
           setFeedback(action.correction);
@@ -186,7 +182,6 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
       if (currentDeck()) {
         const unavailable = !retesting && isWordReviewStale(error);
         setFailed(items => [...items.filter(item => item.action !== action), { action, unavailable }]);
-        if (unavailable) void useWords.getState().refresh();
       }
     } finally {
       if (currentDeck()) {
@@ -214,7 +209,7 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
       return;
     }
     if (!passed && !secondTry) {
-      try { onFirstMiss?.(); }
+      try { onFirstMiss?.(sourceIndex); }
       catch {
         resolved.current = false;
         setGradingError("暂时无法保存本题进度，请重试。");
@@ -235,7 +230,7 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
   }
 
   function startGuidance() {
-    guided.current = true;
+    guided.current = "shown";
     setFlipped(false);
     setGuiding(true);
   }
@@ -255,8 +250,11 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
     }
     setAssessment(null);
     if (!retesting) setFeedback(result);
-    void save({ kind: "rating", word, choice, intentId: createPracticeId(), correction: choice === false ? result : undefined,
+    const recall = assessment.suggestion === true ? "first" : assessment.suggestion === "uncertain" ? "second"
+      : guided.current === "done" ? "guided" : "missed";
+    void save({ kind: "rating", word, choice, recall, intentId: createPracticeId(), correction: choice === false ? result : undefined,
       ...(choice === true && (assessment.suggestion !== true || guided.current) ? { keepBox: true } : {}) });
+    onAdvance?.(sourceIndex + 1);
   }
 
   async function checkAnswer() {
@@ -276,10 +274,14 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
     setGradingError("");
     setChecking(true);
     try {
-      const grade = await checkWordTranslation(word.id, answer, controller.signal, word.created_at || undefined);
+      const grade = await checkWordTranslation(word.id, answer, controller.signal, word.created_at, prompt.prompt);
       if (current()) resolveAttempt(grade.verdict === "equivalent", { title: gradeTitles[grade.verdict], detail: grade.feedback });
-    } catch {
-      if (current()) setGradingError("暂时无法检查答案。已保留你的作答，可以重试。");
+    } catch (error) {
+      if (!current()) return;
+      if (isWordReviewStale(error)) {
+        setStalePrompt(true);
+        void useWords.getState().refresh();
+      } else setGradingError("暂时无法检查答案。已保留你的作答，可以重试。");
     } finally {
       if (checkRequest.current === controller) checkRequest.current = null;
       if (current()) setChecking(false);
@@ -290,7 +292,13 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
     if (!word || resolved.current || !currentDeck()) return;
     resolved.current = true;
     if (retesting) void save({ kind: inFollowup ? "reinforce" : "skip", word });
-    else nextCard();
+    else {
+      if (!inFollowup) {
+        setSkipped(value => value + 1);
+        onAdvance?.(sourceIndex + 1);
+      }
+      nextCard();
+    }
   }
 
   const saveStatus = <>
@@ -305,32 +313,23 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
       </>}
     </div>)}
   </>;
-  if (!word) {
-    const remembered = [...choices.values()].filter(choice => choice === true).length;
-    const uncertain = [...choices.values()].filter(choice => choice === "uncertain").length;
-    const deferred = missed.filter(index => index >= cutoff && choices.get(deck[index].id) === false).length;
-    return <section className="card grid place-items-center gap-3 p-8 text-center">
-      <Buddy mood="cheer" size={120} />
-      <h3 className="font-display text-xl font-semibold text-ink" ref={completionTitle} tabIndex={-1}>{learning ? "学习完成！" : "复习完成！"}</h3>
-      <p className="text-sm text-muted">记得 {remembered} · 待加强 {choices.size - remembered}</p>
-      <p className="text-xs text-muted">熟悉 {remembered} · 模糊 {uncertain} · 遗忘 {choices.size - remembered - uncertain}</p>
-      {deferred > 0 && <p className="text-sm text-muted">{deferred} 条表达间隔不足，定级半小时后再复习。</p>}
-      <ul className="wordbag-review-dates">{deck.map(entry => {
-        const stored = savedWords.find(candidate => candidate.id === entry.id && candidate.created_at === entry.created_at && candidate.text === entry.text);
-        return stored && choices.has(entry.id) && !pending.has(entry.id) && !failed.some(item => item.action.word.id === entry.id) &&
-          <li key={entry.id}><strong lang="en">{entry.text}</strong><ReviewDue word={stored} /></li>;
-      })}</ul>
-      {saveStatus}
-      <Button onClick={onDone}>回到列表</Button>
-    </section>;
-  }
+  if (stalePrompt) return <section className="card grid place-items-center gap-3 p-8 text-center">
+    <p role="alert">这条收藏已更新，请重新打开后再作答。</p>
+    <Button onClick={onDone}>回到列表</Button>
+  </section>;
+  if (!word) return <WordReviewSummary deck={deck} learning={learning} ratings={ratings} skipped={skipped}
+    deferred={missed.filter(index => index >= cutoff && ratings.get(deck[index].id)?.choice === false).length}
+    saving={!!pending.size || failed.some(item => !item.unavailable)} saveStatus={saveStatus}
+    nextCount={nextCount} onContinue={onContinue} onDone={onDone}
+    onRepeat={indices => { setRepeat(indices); setI(deck.length); }} />;
 
   const step = (
     <p className="wordbag-attempt" ref={stepLabel} tabIndex={-1}>
       {learning && !inFollowup && <strong>{preview ? "先学这条" : "收起内容，试着回忆"}</strong>}
       {!retesting && !inFollowup && <span>第 {sourceIndex + 1} / {deck.length} 条</span>}
       {secondTry && !assessment && <span className="wordbag-repeat" role="status">立即再试 · 第 2 次作答</span>}
-      {inFollowup && <strong>组末补练{!retesting && ` · ${i - deck.length + 1} / ${followups.length}`}</strong>}
+      {inFollowup && <strong>{repeat ? "再练待加强" : "组末补练"}{!retesting && ` · ${i - deck.length + 1} / ${followups.length}`}</strong>}
+      {repeat && <span>本次练习不重复定级</span>}
     </p>
   );
   if (preview) return <section className="card wordbag-learn" aria-label="学习新收藏">
@@ -352,7 +351,7 @@ export function WordReviewDeck({ deck, mode, activity = "review", review, onDone
     {step}
     <WordBagArtwork scenarioId={word.scenario_id} compact />
     <WordGuidedPractice key={i} word={word} prompt={prompt?.prompt ?? word.meaning}
-      onDone={() => setGuiding(false)} onDefer={() => setGuiding(false)} />
+      onDone={() => { guided.current = "done"; setGuiding(false); }} onDefer={() => setGuiding(false)} />
   </section>;
 
   const result = feedback ?? assessment?.feedback;

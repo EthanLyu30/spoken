@@ -1,7 +1,30 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { startRecording, floatToPcm16, resampleTo16k } from "./recorder";
 import * as capture from "./audioCapture";
+import * as telemetry from "./telemetry";
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+it("measures each mic start once with only elapsed time and outcome, including cancelled permission prompts", async () => {
+  const timing = vi.spyOn(telemetry, "reportTiming").mockImplementation(() => {});
+  const mic = microphone();
+  const success = new AbortController();
+  await startRecording(undefined, success.signal);
+  success.abort();
+  expect(mic.trackStop).toHaveBeenCalledOnce();
+  const getMedia = vi.mocked(navigator.mediaDevices.getUserMedia);
+  getMedia.mockRejectedValueOnce(new Error("private microphone detail"));
+  await expect(startRecording()).rejects.toThrow("private microphone detail");
+  let deny!: () => void;
+  getMedia.mockReturnValueOnce(new Promise((_resolve, reject) => { deny = () => reject(new Error("closed")); }));
+  const pending = new AbortController();
+  const result = expect(startRecording(undefined, pending.signal)).rejects.toThrow();
+  pending.abort();
+  expect(timing.mock.calls).toEqual(["ok", "error", "cancelled"].map(outcome => [
+    "mic.start", expect.any(Number), { outcome },
+  ]));
+  deny();
+  await result;
+  expect(timing).toHaveBeenCalledTimes(3);
+});
 it.each(["constructor", "processor"])("releases the acquired microphone when %s initialization fails", async (failure) => {
   const stop = vi.fn();
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop }] })) } });

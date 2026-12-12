@@ -55,6 +55,26 @@ async function setup() {
   return user;
 }
 
+it("asks whether to continue or discard interrupted work without needing the catalogue or exposing answers", async () => {
+  const resume = vi.fn(), exit = vi.fn();
+  mocks.session = {
+    interrupted: { mode: "simulation", deck: { topic: "运动" }, answers: ["Private answer."] },
+    resume, exit,
+  };
+  const user = userEvent.setup();
+  render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><Interview /></MemoryRouter>);
+  expect(await screen.findByText(/运动.*模拟模式/)).toBeVisible();
+  expect(screen.getByText(/已完成 1/)).toBeVisible();
+  expect(screen.queryByText("Private answer.")).not.toBeInTheDocument();
+  expect(mocks.getInterviewSets).not.toHaveBeenCalled();
+  expect(resume).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "继续访谈" }));
+  expect(resume).toHaveBeenCalledOnce();
+  await user.click(screen.getByRole("button", { name: "放弃本次" }));
+  expect(exit).toHaveBeenCalledOnce();
+  expect(mocks.begin).not.toHaveBeenCalled();
+});
+
 it("shows six of the selected source's groups per page and keeps the last page reachable", async () => {
   const user = await setup();
   const topics = screen.getByRole("group", { name: "选择访谈主题" });

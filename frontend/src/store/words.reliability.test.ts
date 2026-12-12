@@ -1,11 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import type { Word, WordRetestRound } from "../lib/api";
 import { clearToken, setToken } from "../lib/authToken";
-import { rotateClientId } from "../lib/clientId";
+import { CLIENT_ID_KEY, getClientId, rotateClientId } from "../lib/clientId";
 const api = vi.hoisted(() => ({ getWords: vi.fn(), postWord: vi.fn(), deleteWord: vi.fn(), patchWord: vi.fn(),
-  patchWordDefinition: vi.fn(), fillWordDefinition: vi.fn(), reviewWord: vi.fn(), rateWordRetest: vi.fn() }));
+  patchWordDefinition: vi.fn(), patchWordTopic: vi.fn(), fillWordDefinition: vi.fn(), reviewWord: vi.fn(), rateWordRetest: vi.fn() }));
 vi.mock("../lib/api", () => api);
-import { acknowledgeRetestCorrection, captureRetestCorrection, useWords } from "./words";
+import { acknowledgeRetestCorrection, captureRetestCorrection, captureRetestProgress, saveRetestFirstMiss, useWords } from "./words";
 const word: Word = { id: 1, text: "hello", meaning: "你好", example: "", scenario_id: "", kind: "word", mastered: false, created_at: "" };
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: Error) => void;
@@ -17,6 +17,68 @@ const flush = async () => {
     await Promise.resolve();
 };
 beforeEach(() => { clearToken(); localStorage.clear(); rotateClientId(); vi.resetAllMocks(); useWords.getState().reset(); api.deleteWord.mockResolvedValue(undefined); });
+
+it("invalidates an old translation after a changed meaning, but keeps it on an example-only edit", async () => {
+  const shown = { ...word, review_translation: "您好" };
+  const edited = { ...shown, example: "Hello there." };
+  useWords.setState({ words: [shown] });
+  api.patchWordDefinition.mockResolvedValueOnce(edited).mockResolvedValueOnce({ ...edited, meaning: "喂" });
+  await useWords.getState().saveDefinition(shown, { example: edited.example });
+  expect(useWords.getState().words[0].review_translation).toBe("您好");
+  await useWords.getState().saveDefinition(shown, { meaning: "喂" });
+  expect(useWords.getState().words[0].review_translation).toBeFalsy();
+});
+
+it.each([404, 409])("does not restore a stale deletion while reconciling a %i", async status => {
+  const shown = { ...word, created_at: "2026-11-25T11:45:10.123456" };
+  const replacement = { ...shown, created_at: "2026-11-25T11:45:10.123457" };
+  const read = deferred<Word[]>();
+  api.deleteWord.mockRejectedValueOnce({ status, code: status === 409 ? "word_changed" : undefined });
+  api.getWords.mockReturnValue(read.promise);
+  useWords.setState({ words: [shown], fetchedOnce: true });
+  useWords.getState().remove(shown);
+  await flush();
+  expect(useWords.getState().words).toEqual([]);
+  expect(api.deleteWord).toHaveBeenCalledWith(shown);
+  read.resolve([replacement]);
+  await flush();
+  expect(useWords.getState().words).toEqual([replacement]);
+});
+
+it.each(["topic", "mastery", "meaning"] as const)("reconciles a %s edit against a recycled id", async field => {
+  const shown = { ...word, created_at: "2026-11-25T11:45:10.123456" };
+  const replacement = { ...shown, created_at: "2026-11-25T11:45:10.123457" };
+  const conflict = { status: 409, code: "word_changed" };
+  api.getWords.mockResolvedValue([replacement]);
+  useWords.setState({ words: [shown], fetchedOnce: true });
+  if (field === "topic") {
+    api.patchWordTopic.mockRejectedValueOnce(conflict);
+    await expect(useWords.getState().setTopic(shown, "问候")).rejects.toBe(conflict);
+    expect(api.patchWordTopic).toHaveBeenCalledWith(shown, "问候");
+  } else if (field === "mastery") {
+    api.patchWord.mockRejectedValueOnce(conflict);
+    useWords.getState().toggleMaster(shown);
+    await flush();
+    expect(api.patchWord).toHaveBeenCalledWith(shown, true);
+  } else {
+    api.patchWordDefinition.mockRejectedValueOnce(conflict);
+    await expect(useWords.getState().saveDefinition(shown, { meaning: "喂" })).rejects.toBe(conflict);
+  }
+  await flush();
+  expect(useWords.getState().words).toEqual([replacement]);
+});
+
+it("keeps a delayed click on an old row from changing a newer copy with the same id", async () => {
+  const replacement = { ...word, created_at: "2026-11-25T11:45:10.123457" };
+  useWords.setState({ words: [replacement] });
+  useWords.getState().toggleMaster(word);
+  useWords.getState().remove(word);
+  await expect(useWords.getState().setTopic(word, "问候")).rejects.toMatchObject({ code: "word_changed" });
+  expect(useWords.getState().words).toEqual([replacement]);
+  expect(api.patchWord).not.toHaveBeenCalled();
+  expect(api.patchWordTopic).not.toHaveBeenCalled();
+  expect(api.deleteWord).not.toHaveBeenCalled();
+});
 
 it("does not confirm an editor response from an older server which ignores the edited field", async () => {
   useWords.setState({ words: [word] });
@@ -45,6 +107,21 @@ it("cannot rate the replacement of a mounted card with a recycled id", async () 
   await expect(useWords.getState().review(shown, true, "stale-card")).rejects.toMatchObject({ code: "word_changed" });
   expect(api.reviewWord).not.toHaveBeenCalled();
   expect(useWords.getState().words).toEqual([current]);
+});
+
+it("revalidates a rejected rating even when the deck has already closed", async () => {
+  const scheduled: Word = { ...word, box: 1, familiarity: "familiar", last_reviewed: "2026-12-03T10:00:00.000001" };
+  const pending = deferred<Word>();
+  api.reviewWord.mockReturnValue(pending.promise);
+  api.getWords.mockResolvedValue([scheduled]);
+  useWords.setState({ words: [word], fetchedOnce: true });
+  const saving = useWords.getState().review(word, true, "stale-after-navigation", "learn_confirm", "first");
+  pending.reject(Object.assign(new Error("already scheduled"), { status: 409, code: "word_changed" }));
+  await expect(saving).rejects.toMatchObject({ code: "word_changed" });
+  useWords.getState().ensureLoaded();
+  await flush();
+  expect(useWords.getState().words).toEqual([scheduled]);
+  expect(api.reviewWord).toHaveBeenCalledOnce();
 });
 
 it("retains each review activity through reload while recovering an older receipt", async () => {
@@ -121,7 +198,7 @@ it("keeps the last collect intent after remove and re-add during creation", asyn
   const pending = deferred<Word>();
   api.postWord.mockReturnValue(pending.promise);
   useWords.getState().collect({ text: "hello" });
-  useWords.getState().remove(useWords.getState().words[0].id);
+  useWords.getState().remove(useWords.getState().words[0]);
   useWords.getState().collect({ text: "hello" });
   pending.resolve(word);
   await flush();
@@ -129,12 +206,38 @@ it("keeps the last collect intent after remove and re-add during creation", asyn
   expect(api.deleteWord).not.toHaveBeenCalled();
   expect(api.postWord).toHaveBeenCalledTimes(1);
 });
+
+it("deletes only the selected copy when two scenes contain the same text", async () => {
+  const airport = { ...word, scenario_id: "airport", created_at: "2026-12-03T12:00:00.000001" };
+  const hotel = { ...airport, id: 2, scenario_id: "hotel", created_at: "2026-12-03T12:00:00.000002" };
+  const first = deferred<void>();
+  api.deleteWord.mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error("offline"));
+  useWords.setState({ words: [airport, hotel] });
+  useWords.getState().remove(airport);
+  expect(useWords.getState().words).toEqual([hotel]);
+  useWords.getState().remove(hotel);
+  expect(useWords.getState().words).toEqual([]);
+  first.resolve();
+  await flush();
+  expect(api.deleteWord.mock.calls.map(([row]) => row.id)).toEqual([1, 2]);
+  expect(useWords.getState().words).toEqual([hotel]);
+});
+
+it("restores the failed deletion beside another scene's identical expression", async () => {
+  const other = { ...word, id: 2, scenario_id: "hotel" };
+  api.deleteWord.mockRejectedValueOnce(new Error("offline"));
+  useWords.setState({ words: [word, other] });
+  useWords.getState().remove(word);
+  await flush();
+  expect(useWords.getState().words).toEqual([word, other]);
+});
+
 it("does not resurrect an explicitly removed collection from a stale refresh", async () => {
   const pending = deferred<Word[]>();
   api.getWords.mockReturnValue(pending.promise);
   useWords.setState({ words: [word] });
   const refresh = useWords.getState().refresh();
-  useWords.getState().remove(1);
+  useWords.getState().remove(word);
   await flush();
   pending.resolve([word]);
   await refresh;
@@ -151,8 +254,8 @@ it("serializes mastery writes so the server and UI keep the latest toggle", asyn
     return { ...word, mastered: value };
   });
   useWords.setState({ words: [word] });
-  useWords.getState().toggleMaster(1);
-  useWords.getState().toggleMaster(1);
+  useWords.getState().toggleMaster(word);
+  useWords.getState().toggleMaster(word);
   await flush();
   expect(api.patchWord).toHaveBeenCalledTimes(1);
   first.resolve({ ...word, mastered: true });
@@ -165,10 +268,10 @@ it("keeps optimistic mastery through a refresh and an earlier write failure", as
   api.patchWord.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
   api.getWords.mockResolvedValue([word]);
   useWords.setState({ words: [word] });
-  useWords.getState().toggleMaster(1);
+  useWords.getState().toggleMaster(word);
   await useWords.getState().refresh();
   expect(useWords.getState().words[0].mastered).toBe(true);
-  useWords.getState().toggleMaster(1);
+  useWords.getState().toggleMaster(word);
   first.reject(new Error("offline"));
   await flush();
   expect(useWords.getState().words[0].mastered).toBe(false);
@@ -186,6 +289,17 @@ it("returns failed reviews and reuses the same receipt when the response was los
   expect(key.length).toBeLessThanOrEqual(80);
   expect(api.reviewWord.mock.calls[1][3]).toBe(key);
   expect(useWords.getState().words[0].box).toBe(1);
+});
+
+it("replays the same recall outcome after a lost response", async () => {
+  api.reviewWord.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ ...word, box: 1 });
+  useWords.setState({ words: [word], fetchedOnce: true });
+  await expect(useWords.getState().review(word, true, "guided-replay", "early", "guided")).rejects.toThrow("offline");
+  useWords.getState().ensureLoaded();
+  await flush();
+  expect(api.reviewWord.mock.calls.map(call => [call[3], call[6]])).toEqual([
+    ["guided-replay", "guided"], ["guided-replay", "guided"],
+  ]);
 });
 
 it("updates cached mastery when a spaced review demotes a mastered word", async () => {
@@ -208,8 +322,8 @@ it("keeps newer optimistic mastery visible and rolls back to the review result o
   useWords.setState({ words: [mastered] });
 
   const review = useWords.getState().review(mastered, false, "demote-before-toggle", "early");
-  useWords.getState().toggleMaster(word.id);
-  useWords.getState().toggleMaster(word.id);
+  useWords.getState().toggleMaster(word);
+  useWords.getState().toggleMaster(word);
   expect(useWords.getState().words[0].mastered).toBe(true);
 
   reviewed.resolve({ ...mastered, mastered: false, familiarity: "forgot" });
@@ -225,8 +339,8 @@ it("does not dispatch queued mastery under a new owner", async () => {
   const first = deferred<Word>();
   api.patchWord.mockReturnValue(first.promise);
   useWords.setState({ words: [word] });
-  useWords.getState().toggleMaster(1);
-  useWords.getState().toggleMaster(1);
+  useWords.getState().toggleMaster(word);
+  useWords.getState().toggleMaster(word);
   await flush();
   useWords.getState().reset();
   useWords.setState({ words: [{ ...word, text: "new owner" }] });
@@ -259,13 +373,131 @@ it("keeps a newly selected identical rating distinct from a retry of the older r
   expect(useWords.getState().words[0].box).toBe(2);
 });
 
+const scheduled: Word = { ...word, learning_pending: false, familiarity: "familiar", box: 1,
+  last_reviewed: "2026-12-11T12:30:00", due_at: "2026-12-12T12:30:00" };
+const completed: WordRetestRound = { id: "after-retest", words: 1, sentences: 0, familiar: 1,
+  uncertain: 0, forgot: 0, skipped: 0, next_item: null, confirmed_rating: "familiar" };
+
+it("updates learning after a retest even when the list refresh began before the save", async () => {
+  const read = deferred<Word[]>();
+  api.getWords.mockReturnValueOnce(read.promise);
+  api.rateWordRetest.mockResolvedValue({ ...completed, updated_word: scheduled });
+  useWords.setState({ words: [word], fetchedOnce: true });
+  const pending = useWords.getState().refresh();
+  await useWords.getState().rateRetest(word, completed.id, 0, "familiar");
+  read.resolve([word]);
+  await pending;
+  expect(useWords.getState().words).toEqual([scheduled]);
+  expect(api.getWords).toHaveBeenCalledOnce();
+});
+
+it("refreshes after an older retest response omits the saved schedule", async () => {
+  api.rateWordRetest.mockResolvedValue(completed);
+  api.getWords.mockResolvedValue([scheduled]);
+  useWords.setState({ words: [word], fetchedOnce: true });
+  await useWords.getState().rateRetest(word, completed.id, 0, "familiar");
+  await flush();
+  expect(useWords.getState().words).toEqual([scheduled]);
+});
+
+it("preserves pending mastery, a concurrent topic edit and the saved retest schedule on rollback", async () => {
+  const result = deferred<WordRetestRound>();
+  const toggle = deferred<Word>();
+  api.rateWordRetest.mockReturnValue(result.promise);
+  api.patchWord.mockReturnValue(toggle.promise);
+  api.patchWordTopic.mockResolvedValue({ ...word, topic: "寒暄" });
+  useWords.setState({ words: [word], fetchedOnce: true });
+  const save = useWords.getState().rateRetest(word, completed.id, 0, "familiar");
+  useWords.getState().toggleMaster(word);
+  await useWords.getState().setTopic(word, "寒暄");
+  result.resolve({ ...completed, updated_word: scheduled });
+  await save;
+  expect(useWords.getState().words).toEqual([{ ...scheduled, topic: "寒暄", mastered: true }]);
+  toggle.reject(new Error("offline"));
+  await flush();
+  expect(useWords.getState().words).toEqual([{ ...scheduled, topic: "寒暄" }]);
+});
+
+it("cannot apply a saved retest to a subsequent owner", async () => {
+  const result = deferred<WordRetestRound>();
+  api.rateWordRetest.mockReturnValue(result.promise);
+  useWords.setState({ words: [word], fetchedOnce: true });
+  const save = useWords.getState().rateRetest(word, completed.id, 0, "familiar");
+  await flush();
+  expect(api.rateWordRetest).toHaveBeenCalledOnce();
+  useWords.getState().reset();
+  useWords.setState({ words: [word], fetchedOnce: true });
+  result.resolve({ ...completed, updated_word: scheduled });
+  await expect(save).rejects.toMatchObject({ name: "AbortError" });
+  expect(useWords.getState().words).toEqual([word]);
+  expect(api.getWords).not.toHaveBeenCalled();
+});
+
+it("scopes memory-only retries, pending ratings and corrections to their account", async () => {
+  const first = `test.${btoa(JSON.stringify({ sub: "16", ver: "first" }))}.signature`;
+  const second = `test.${btoa(JSON.stringify({ sub: "17", ver: "second" }))}.signature`;
+  const round = { ...completed, next_item: { word, position: 0 } };
+  const snapshot = { learning: true, last_reviewed: null };
+  api.rateWordRetest.mockRejectedValueOnce(new Error("offline"));
+  setToken(first);
+  const denied = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+  try {
+    saveRetestFirstMiss(word, round.id, 0);
+    expect(captureRetestProgress()(round)).toEqual({ rating: "second_attempt" });
+    await expect(useWords.getState().rateRetest(word, round.id, 0, "forgot", undefined, snapshot)).rejects.toThrow("offline");
+    setToken(second);
+    useWords.getState().reset();
+    expect(captureRetestProgress()(round)).toBeUndefined();
+    expect(captureRetestCorrection()(round.id)).toBeUndefined();
+    setToken(first);
+    useWords.getState().reset();
+    expect(captureRetestProgress()(round)).toEqual({ rating: "forgot", learningSnapshot: snapshot });
+    expect(captureRetestCorrection()(round.id)).toMatchObject({ confirmed: false, learningSnapshot: snapshot });
+    captureRetestProgress()(null);
+    captureRetestCorrection()();
+    expect(captureRetestProgress()(round)).toBeUndefined();
+    expect(captureRetestCorrection()(round.id)).toBeUndefined();
+  } finally { denied.mockRestore(); }
+});
+
+it.each([false, true])("does not restore a previous guest's retest when rotation fails (removal denied: %s)", blocked => {
+  const oldGuest = getClientId();
+  const round = { ...completed, next_item: { word, position: 0 } };
+  saveRetestFirstMiss(word, round.id, 0);
+  expect(captureRetestProgress()(round)?.rating).toBe("second_attempt");
+  const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+  const removal = blocked ? vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => { throw new Error("denied"); }) : null;
+  let rotated: string;
+  try {
+    rotated = rotateClientId();
+    useWords.getState().reset();
+    expect(rotated).not.toBe(oldGuest);
+    expect(captureRetestProgress()(round)).toBeUndefined();
+    expect(getClientId()).toBe(rotated);
+    if (!blocked) expect(localStorage.getItem(CLIENT_ID_KEY)).not.toBe(oldGuest);
+  } finally {
+    quota.mockRestore();
+    removal?.mockRestore();
+  }
+  expect(getClientId()).toBe(rotated);
+  expect(localStorage.getItem(CLIENT_ID_KEY)).toBe(rotated);
+});
+
+it("accepts a newer guest from another tab after rotation fails", () => {
+  const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+  try { rotateClientId(); }
+  finally { quota.mockRestore(); }
+  localStorage.setItem(CLIENT_ID_KEY, "another-guest");
+  expect(getClientId()).toBe("another-guest");
+});
+
 it("retires a failed review after confirmed removal even if the server recycles the entire row identity", async () => {
   api.reviewWord.mockRejectedValueOnce(new Error("response lost")).mockResolvedValueOnce({...word,box:0});
   api.postWord.mockResolvedValue(word);
   useWords.setState({words:[word]});
   await expect(useWords.getState().review(word,true,"deleted-choice")).rejects.toThrow("response lost");
   const oldKey=api.reviewWord.mock.calls[0][3];
-  useWords.getState().remove(1);await flush();
+  useWords.getState().remove(word);await flush();
   useWords.getState().collect({text:"hello"});await flush();
   await expect(useWords.getState().review(word,false,"recollected-choice")).resolves.toBeUndefined();
   expect(api.reviewWord.mock.calls[1][3]).not.toBe(oldKey);
@@ -391,10 +623,10 @@ it("rebases mastery rollback on the latest idle authoritative refresh", async ()
   api.patchWord.mockResolvedValueOnce({...word,mastered:true}).mockRejectedValueOnce(new Error("offline"));
   api.getWords.mockResolvedValue([word]);
   useWords.setState({words:[word]});
-  useWords.getState().toggleMaster(1);await flush();
+  useWords.getState().toggleMaster(word);await flush();
   expect(useWords.getState().words[0].mastered).toBe(true);
   await useWords.getState().refresh();
-  useWords.getState().toggleMaster(1);await flush();
+  useWords.getState().toggleMaster(word);await flush();
   expect(useWords.getState().words[0].mastered).toBe(false);
 });
 
@@ -402,9 +634,9 @@ it("does not reuse old mastery confirmation after confirmed removal and recycled
   api.patchWord.mockResolvedValueOnce({...word,mastered:true}).mockRejectedValueOnce(new Error("offline"));
   api.postWord.mockResolvedValue(word);
   useWords.setState({words:[word]});
-  useWords.getState().toggleMaster(1);await flush();
-  useWords.getState().remove(1);await flush();
+  useWords.getState().toggleMaster(word);await flush();
+  useWords.getState().remove(word);await flush();
   useWords.getState().collect({text:"hello"});await flush();
-  useWords.getState().toggleMaster(1);await flush();
+  useWords.getState().toggleMaster(word);await flush();
   expect(useWords.getState().words[0].mastered).toBe(false);
 });

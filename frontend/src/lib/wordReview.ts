@@ -1,4 +1,13 @@
-import type { Word } from "./api";
+import type { Word, WordRecall } from "./api";
+
+export function isWordRecall(value: unknown): value is WordRecall {
+  return value === "first" || value === "second" || value === "guided" || value === "missed" || value === "skipped";
+}
+
+export type WordIdentity = Pick<Word, "id" | "created_at" | "text">;
+export function sameWord(left: WordIdentity, right?: WordIdentity): boolean {
+  return !!right && left.id === right.id && left.created_at === right.created_at && left.text === right.text;
+}
 
 export type ReviewMode = "flip" | "translate" | "cloze";
 

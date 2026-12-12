@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy } from "react";
 import { Routes, Route, Navigate, matchPath, useLocation } from "react-router-dom";
 import { DictionaryProvider } from "./components/dictionary/DictionaryProvider";
 import { Onboarding } from "./components/Onboarding";
@@ -88,8 +88,7 @@ export default function App() {
           </div>
         )}
         {!focused && !hasRehearsalHeader && <AppHeader />}
-        <RouteErrorBoundary key={location.pathname}>
-        <Suspense
+        <RouteErrorBoundary key={location.pathname}
           fallback={
             <div role="status" className="route-loading" id={hasSkipTarget ? "spoken-main" : undefined} tabIndex={hasSkipTarget ? -1 : undefined}>
               正在打开页面…
@@ -120,7 +119,6 @@ export default function App() {
             <Route path="/feedback/receipt/:ticketId" element={<FeedbackReceipt key={location.pathname + location.hash + generation} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </Suspense>
         </RouteErrorBoundary>
         {section !== "feedback" && <Onboarding />}
       </div>

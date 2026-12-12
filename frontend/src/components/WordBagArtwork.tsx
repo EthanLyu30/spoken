@@ -28,9 +28,8 @@ export function WordBagArtwork({ scenarioId = "", compact = false }: { scenarioI
   const [localPaused, setLocalPaused] = useState(false);
   const paused = motion?.paused ?? localPaused;
   const scene = scenarioId && scenarioId !== "cafe" ? rehearsalScene(scenarioId) : null;
-  const position = scene ? `${(scene.cell % 3) * 50}% ${Math.floor(scene.cell / 3) * 50}%` : undefined;
-  const image = scene?.atlas ?? (scenarioId === "cafe" ? cafeArt : studyArt);
-  const style = { "--wordbag-art": `url(${image})`, "--wordbag-position": position } as CSSProperties;
+  const image = scene?.image ?? (scenarioId === "cafe" ? cafeArt : studyArt);
+  const style = { "--wordbag-art": `url(${image})`, "--wordbag-small-art": scene && `url(${scene.small})` } as CSSProperties;
   return <div className={`wordbag-artwork${compact ? " wordbag-artwork-compact" : ""}`} data-paused={paused || undefined}>
     <div key={scenarioId} className={`wordbag-art-image${scene ? " wordbag-art-atlas" : ""}`} style={style} aria-hidden="true" />
     {!reduced && <>

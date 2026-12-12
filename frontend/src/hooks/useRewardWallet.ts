@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { ApiError, request } from "../lib/api";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
 import { rewardsPath, updateEquipment, type RewardItem } from "../lib/rewards";
+import { subscribeProgress } from "../lib/progressCache";
 
 export interface ShopItem { id: RewardItem; price: number; owned: boolean }
 export interface RewardAchievement { id: "seven-days" | "five-scenes"; count: number; target: number; earned: boolean }
@@ -26,11 +27,13 @@ const emptyWallet = (): WalletState => ({ generation: getAuthGeneration(), walle
 const useWalletState = create<WalletState>(emptyWallet);
 let reading: AbortController | undefined;
 let writing: AbortController | undefined;
+let refreshAfterWrite = false;
 
 subscribeAuthGeneration(() => {
   reading?.abort();
   writing?.abort();
   reading = writing = undefined;
+  refreshAfterWrite = false;
   useWalletState.setState(emptyWallet());
 });
 
@@ -52,6 +55,16 @@ async function refreshWallet() {
   } finally {
     if (reading === controller) reading = undefined;
   }
+}
+
+function invalidateWallet() {
+  if (writing) {
+    refreshAfterWrite = true;
+    return;
+  }
+  reading?.abort();
+  reading = undefined;
+  void refreshWallet();
 }
 
 // A claim may finish after navigation from Home to the shop. Both views use the
@@ -80,19 +93,41 @@ async function changeWallet(endpoint: string, init: RequestInit, notice: string,
     }
     if (current()) useWalletState.setState({ error: failure instanceof ApiError && failure.status === 409 ? failure.message : "这次操作未确认，请重试。" });
   } finally {
-    if (writing === controller) writing = undefined;
-    if (current()) useWalletState.setState({ pending: false });
+    if (writing === controller && current()) {
+      writing = undefined;
+      useWalletState.setState({ pending: false });
+      if (refreshAfterWrite) {
+        refreshAfterWrite = false;
+        void refreshWallet();
+      }
+    }
   }
 }
 
-export function useRewardWallet(practiceCount?: number) {
+export function useRewardWallet() {
   const state = useWalletState();
   useEffect(() => {
     useWalletState.setState({ notice: "" });
     void refreshWallet();
+    const unsubscribe = subscribeProgress(invalidateWallet);
+    let timer: number;
+    function scheduleMidnight() {
+      const day = 86_400_000;
+      const remaining = day - (Date.now() + 8 * 3_600_000) % day;
+      timer = window.setTimeout(rollOver, remaining + 50);
+    }
+    function rollOver() {
+      invalidateWallet();
+      scheduleMidnight();
+    }
+    scheduleMidnight();
     window.addEventListener("focus", refreshWallet);
-    return () => window.removeEventListener("focus", refreshWallet);
-  }, [state.generation, practiceCount]);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refreshWallet);
+      unsubscribe();
+    };
+  }, [state.generation]);
   return {
     ...state,
     refresh: refreshWallet,

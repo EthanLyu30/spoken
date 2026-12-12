@@ -4,6 +4,13 @@ import { AsrUserCancellation } from "./asrDiagnostics";
 
 afterEach(() => { delete (globalThis as { __TEST_RUN_ID__?: string }).__TEST_RUN_ID__; vi.unstubAllGlobals(); });
 
+it("reports layout shifts as unitless scores without retaining page content", () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
+  vi.stubGlobal("fetch", fetcher);
+  reportTiming("page.cls", 0, { layoutShift: 0.125 });
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({ operation: "page.cls", layout_shift: 0.125, duration_ms: 0 });
+});
+
 it("keeps the playback flag and event ID if an older API rejects voice availability", async () => {
   const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, {status: 422}))
     .mockResolvedValueOnce(new Response(null, {status: 202}));

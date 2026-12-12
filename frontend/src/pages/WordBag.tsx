@@ -1,16 +1,22 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { Link, useLocation } from "react-router-dom";
-import { ArrowLeft, ArrowUpRight, BookOpen, Check, Clock, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeft, ArrowUpRight, BookOpen, Check, Clock, Plus, RotateCcw, Search, Trash2, Volume2, X } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
 import { Buddy } from "../components/Buddy";
 import { ApiError, OwnerTransitionError, type Word, type WordDefinitionEdit } from "../lib/api";
+import { MAX_WORD_CHARS } from "../lib/apiContract";
 import { useWords } from "../store/words";
 import { speakText } from "../lib/speech";
 import { getScenario } from "../data/scenarios";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
-import { familiarityOf, isLearningWord, reviewDueAt, reviewModeForWord, type ReviewMode } from "../lib/wordReview";
+import { familiarityOf, sameWord, type ReviewMode } from "../lib/wordReview";
+import { awaitingLearning, indexLibrary, kindOf, searchTerm, studyPlan, topicOf, unclassified } from "../lib/wordLibrary";
+import {
+  batch, readStudyPosition, remainingCards, resumeBatch, saveStudyPosition, studyKinds, type StudyDeck, type StudyKind,
+} from "../lib/wordStudy";
 import { SceneBookmarks } from "../components/SceneBookmarks";
-import { WordReviewDeck, ReviewDue } from "../components/WordReviewDeck";
+import { WordReviewDeck } from "../components/WordReviewDeck";
+import { ReviewDue } from "../components/WordReviewSummary";
 import { WordReviewContext } from "../components/WordReviewContext";
 import { WordRetest } from "../components/WordRetest";
 import { WordBagArtwork, WordBagMotionProvider } from "../components/WordBagArtwork";
@@ -19,11 +25,9 @@ import { WordBagTopics } from "../components/WordBagTopics";
 import "./WordBagStudy.css";
 
 const familiarityLabels = { new: "待学习", familiar: "熟悉", uncertain: "模糊", forgot: "遗忘" };
-const unclassified = "未分类";
-const topicOf = (word: Word) => word.topic || getScenario(word.scenario_id)?.titleZh || (word.scenario_id === "custom" ? "自定义场景" : unclassified);
-const kindOf = (word: Word) => word.kind === "sentence" ? "sentence" : "word";
-const awaitingLearning = (word: Word) => !word.mastered && isLearningWord(word);
-const dueTime = (word: Word) => reviewDueAt(word.due_at)?.getTime() ?? 0;
+const resumeLabels = { learn: "继续上次学习", due: "继续上次复习", early: "继续提前复习" };
+const pageSize = 30;
+const emptyList: Word[] = [];
 type AddNotice = { status: "saved" | "duplicate"; word: Word } | { status: "error"; reason: string };
 
 function saveErrorReason(error: unknown) {
@@ -58,10 +62,12 @@ export default function WordBag() {
 }
 
 function WordBagContent() {
-  const { hash, key: locationKey } = useLocation();
+  const { pathname, hash, key: locationKey, search, state } = useLocation();
+  const navigate = useNavigate();
   const words = useWords((s) => s.words);
   const declaredTopics = useWords(s => s.topics);
   const fetchedOnce = useWords((s) => s.fetchedOnce);
+  const refreshing = useWords((s) => s.refreshing);
   const error = useWords((s) => s.error);
   const ensureLoaded = useWords((s) => s.ensureLoaded);
   const collect = useWords((s) => s.collect);
@@ -72,8 +78,12 @@ function WordBagContent() {
   const reviewWordId = useWords((s) => s.review);
   const generation = useSyncExternalStore(subscribeAuthGeneration, getAuthGeneration, getAuthGeneration);
 
-  const [open, setOpen] = useState<number | null>(null);
-  const [deck, setDeck] = useState<{ words: Word[]; mode: ReviewMode; kind: "learn" | "due" | "early" } | null>(null);
+  const [open, setOpen] = useState<Word | null>(null);
+  const [deck, setDeck] = useState<StudyDeck | null>(null);
+  const [memoryOnly, setMemoryOnly] = useState(false);
+  const [groupSize, setGroupSize] = useState(10);
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
   const [retesting, setRetesting] = useState(false);
   const [kind, setKind] = useState<WordBagKind>("all");
   const [newWord, setNewWord] = useState("");
@@ -87,8 +97,11 @@ function WordBagContent() {
   const [preferredMode, setPreferredMode] = useState<ReviewMode | null>(null);
   const [topicNotice, setTopicNotice] = useState("");
   const [managedTopic, setManagedTopic] = useState("");
-  const [, updateClock] = useState(Date.now);
+  const [now, updateClock] = useState(Date.now);
   const listHeading = useRef<HTMLHeadingElement>(null);
+  const entriesHeading = useRef<HTMLHeadingElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
+  const openedShortcut = useRef<string>();
   const reviewPlan = useRef<HTMLElement>(null);
   const returnFocus = useRef(false);
   const jumpTo = useRef<number>();
@@ -106,18 +119,19 @@ function WordBagContent() {
   }, [hash, locationKey]);
 
   useEffect(() => {
-    ensureLoaded();
-  }, [ensureLoaded]);
+    const study = new URLSearchParams(search).get("study");
+    ensureLoaded(study === "learn" || study === "review");
+  }, [ensureLoaded, locationKey, search]);
   useEffect(() => {
     const controller = new AbortController();
     void refreshTopics(controller.signal);
     return () => controller.abort();
   }, [generation, refreshTopics]);
   useEffect(() => {
-    if (open === null || jumpTo.current !== open) return;
+    if (open === null || jumpTo.current !== open.id) return;
     jumpTo.current = undefined;
-    document.getElementById(`wordbag-entry-${open}`)?.focus();
-  }, [open, topic, kind, familiarity]);
+    document.getElementById(`wordbag-entry-${open.id}`)?.focus();
+  }, [open, topic, kind, familiarity, query]);
   useEffect(() => {
     const revalidate = () => {
       if (document.visibilityState !== "visible") return;
@@ -139,16 +153,21 @@ function WordBagContent() {
   }, []);
   useEffect(() => subscribeAuthGeneration(() => {
     setDeck(null); setRetesting(false); setOpen(null); setTopic(""); setFamiliarity(""); setTopicNotice(""); setPreferredMode(null);
+    setPage(0); setQuery(""); setGroupSize(10);
     setKind("all"); setNewWord(""); setAddKind("auto"); setAddTopic(undefined); setAddNotice(undefined);
     setAdding(false); inFlight.current = false; jumpTo.current = undefined; setManagedTopic("");
   }), []);
 
+  function resetPage() {
+    setPage(0);
+    setOpen(null);
+  }
   function selectTopic(next: string) {
     setTopic(next);
     setAddTopic(undefined);
     setManagedTopic("");
     setTopicNotice("");
-    setOpen(null);
+    resetPage();
   }
 
   const saveTo = addTopic ?? (topic || unclassified);
@@ -199,60 +218,86 @@ function WordBagContent() {
   }
 
   function showSavedWord(word: Word) {
-    const current = words.find(row => row.id === word.id && row.created_at === word.created_at && row.text === word.text);
+    const current = words.find(row => sameWord(word, row));
     if (!current) return;
     if (topic && topicOf(current) !== topic) selectTopic(topicOf(current));
     if (kind !== "all" && kindOf(current) !== kind) setKind("all");
     if (familiarity && (familiarity === "new" ? !awaitingLearning(current) : familiarityOf(current) !== familiarity)) setFamiliarity("");
-    setOpen(current.id);
-    if (open === current.id) document.getElementById(`wordbag-entry-${current.id}`)?.focus();
+    if (term && !searchIndex.get(current.id)?.includes(term)) setQuery("");
+    setOpen(current);
+    if (open && sameWord(open, current)) document.getElementById(`wordbag-entry-${current.id}`)?.focus();
     else jumpTo.current = current.id;
   }
 
-  const all = words.filter(word => word.id > 0);
+  const listedWords = viewingList ? words : emptyList;
+  const { all, topicCounts, topics, removableTopics, searchIndex } =
+    useMemo(() => indexLibrary(listedWords, declaredTopics), [listedWords, declaredTopics]);
   const hasCache = all.length > 0;
   const showLoading = !hasCache && !fetchedOnce && !error;
   const showError = !hasCache && error && addNotice?.status !== "error";
   const showEmpty = !hasCache && fetchedOnce && !showError;
-  const topicCounts = new Map<string, number>();
-  for (const word of all) {
-    const name = topicOf(word);
-    topicCounts.set(name, (topicCounts.get(name) ?? 0) + 1);
-  }
-  const topics = [...new Set([...declaredTopics, ...topicCounts.keys(), unclassified])]
-    .sort((a, b) => a === unclassified ? 1 : b === unclassified ? -1 : a.localeCompare(b, "zh-CN"));
-  const inferredTopics = new Set(all.filter(word => !word.topic).map(topicOf));
-  const removableTopics = new Set(declaredTopics);
-  for (const word of all) {
-    if (word.topic && word.topic !== unclassified && word.topic !== "全部收藏" && !inferredTopics.has(word.topic))
-      removableTopics.add(word.topic);
-  }
-  const topicWords = all.filter(w => !topic || topicOf(w) === topic);
-  const active = topicWords.filter(w => (kind === "all" || kindOf(w) === kind)
-    && (!familiarity || (familiarity === "new" ? awaitingLearning(w) : familiarityOf(w) === familiarity)));
-  const eligible = active.filter(w => w.id > 0 && (!w.mastered || familiarity === "familiar"));
-  const newWords = eligible.filter(awaitingLearning);
-  const learned = eligible.filter(word => !isLearningWord(word)).sort((a, b) => dueTime(a) - dueTime(b) || a.id - b.id);
-  const now = Date.now();
-  const due = learned.filter(word => !word.mastered && dueTime(word) <= now);
-  const early = learned.filter(word => familiarityOf(word) !== "forgot" || dueTime(word) <= now);
-  const nextDue = learned.find(word => !word.mastered && dueTime(word) > now);
-  const modeCandidates = newWords.length ? newWords : due.length ? due : early;
-  const mode = preferredMode ?? (["translate", "cloze"] as const).find(option =>
-    modeCandidates.some(word => reviewModeForWord(word, option) === option)) ?? "flip";
-  const recallCount = mode === "flip" ? 0 : eligible.filter(word => reviewModeForWord(word, mode) === "flip").length;
+  const term = searchTerm(query);
+  const topicWords = useMemo(() => topic ? all.filter(word => topicOf(word) === topic) : all, [all, topic]);
+  const active = useMemo(() => topicWords.filter(word =>
+    (kind === "all" || kindOf(word) === kind) &&
+    (!familiarity || (familiarity === "new" ? awaitingLearning(word) : familiarityOf(word) === familiarity)) &&
+    (!term || searchIndex.get(word.id)?.includes(term))), [topicWords, kind, familiarity, term, searchIndex]);
+  const { newWords, due, early, nextDue, mode, recallCount } = useMemo(
+    () => studyPlan(active, familiarity === "familiar", preferredMode, now), [active, familiarity, preferredMode, now]);
   const chooseEarly = due.length === 0 && early.length > 0;
 
-  function startRound(pool: Word[], kind: "learn" | "due" | "early") {
+  const pages = Math.ceil(active.length / pageSize);
+  const openIndex = open ? active.findIndex(word => sameWord(open, word)) : -1;
+  const currentPage = openIndex >= 0 ? Math.floor(openIndex / pageSize) : Math.min(page, Math.max(0, pages - 1));
+  const visible = active.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  function changePage(next: number) {
+    setOpen(null);
+    setPage(next);
+    entriesHeading.current?.focus();
+  }
+
+  function startRound(pool: Word[], kind: StudyKind) {
     if (!pool.length) return;
-    setDeck({ words: pool, mode, kind });
+    setDeck(batch(pool, groupSize, mode, kind));
     setOpen(null);
   }
+
+  // Consume the Home shortcut in history too. Back or reload must preserve
+  // the learner's bookmark instead of immediately starting another group.
+  useEffect(() => {
+    if (!fetchedOnce || !viewingList || openedShortcut.current === locationKey || error ||
+        refreshing || useWords.getState().refreshing) return;
+    openedShortcut.current = locationKey;
+    const params = new URLSearchParams(search);
+    const study = params.get("study");
+    if (study !== "learn" && study !== "review") return;
+    const requested = Number(params.get("size"));
+    const size = [5, 8, 10, 20].includes(requested) ? requested : 10;
+    params.delete("study");
+    params.delete("size");
+    navigate({ pathname, hash, search: params.toString() }, { replace: true, state });
+    const activity = study === "learn" ? "learn" : "due";
+    const pool = activity === "learn" ? newWords : due;
+    const saved = resumeBatch(words, activity);
+    if (!saved && !pool.length) return;
+    setGroupSize(size);
+    setDeck(saved ?? batch(pool, size, mode, activity));
+  }, [fetchedOnce, refreshing, error, viewingList, locationKey, pathname, hash, search, state, navigate, words, newWords, due, mode]);
+
+  const nextPool = useMemo(() => deck?.remaining.length ? remainingCards(deck.remaining, words, deck.kind, now) : [],
+    [deck, words, now]);
+  const bookmarks = useMemo(() => !fetchedOnce || !listedWords.length ? [] : studyKinds.flatMap(activity => {
+    const saved = readStudyPosition(listedWords, now, activity);
+    return saved ? [saved] : [];
+  }), [fetchedOnce, listedWords, now]);
+  useEffect(() => {
+    if (deck) setMemoryOnly(!saveStudyPosition(deck, 0, deck.secondTry, true));
+  }, [deck]);
 
   function closeRetest(focus?: "forgot" | "uncertain") {
     returnFocus.current = true;
     setRetesting(false);
-    if (focus) { setFamiliarity(focus); selectTopic(""); setKind("all"); }
+    if (focus) { setFamiliarity(focus); selectTopic(""); setKind("all"); setQuery(""); }
     void useWords.getState().refresh();
   }
 
@@ -271,10 +316,16 @@ function WordBagContent() {
           </button>
           {!retesting && <h1>{title}</h1>}
         </header>
-        {retesting ? <WordRetest onClose={closeRetest} onFocus={closeRetest} /> : deck && <WordReviewDeck
+        {deck && memoryOnly && <p role="status" className="wordbag-mode-note">本地存储受限，刷新或关闭页面后可能无法继续本组练习。</p>}
+        {retesting ? <WordRetest onClose={closeRetest} onFocus={closeRetest} /> : deck && <WordReviewDeck key={deck.words[0].id}
           deck={deck.words} mode={deck.mode} activity={deck.kind === "learn" ? "learn" : "review"}
-          review={(word, choice, intentId, activityOverride) => reviewWordId(word, choice, intentId,
-            deck.kind === "learn" ? "learn_confirm" : activityOverride ?? deck.kind)} onDone={closeDeck} />}
+          initialSecondTry={deck.secondTry}
+          onFirstMiss={index => setMemoryOnly(!saveStudyPosition(deck, index, true))}
+          onAdvance={index => setMemoryOnly(!saveStudyPosition(deck, index, false))}
+          nextCount={Math.min(groupSize, nextPool.length)}
+          onContinue={() => setDeck(batch(nextPool, groupSize, deck.mode, deck.kind))}
+          review={(word, choice, intentId, activityOverride, recall) => reviewWordId(word, choice, intentId,
+            deck.kind === "learn" ? "learn_confirm" : activityOverride ?? deck.kind, recall)} onDone={closeDeck} />}
       </main>
       <BottomNav />
     </div>;
@@ -282,7 +333,7 @@ function WordBagContent() {
 
   const artworkScene = topic ? topicWords.find(word => getScenario(word.scenario_id))?.scenario_id : undefined;
   const scope = [topic || "全部收藏", kind === "sentence" ? "句子" : kind === "word" ? "单词与短语" : "",
-    familiarityLabels[familiarity as keyof typeof familiarityLabels]].filter(Boolean).join(" · ");
+    familiarityLabels[familiarity as keyof typeof familiarityLabels], term && `「${query.trim()}」`].filter(Boolean).join(" · ");
 
   return (
     <div className="min-h-screen pb-24">
@@ -293,6 +344,13 @@ function WordBagContent() {
             <h1 id="wordbag-title" ref={listHeading} tabIndex={-1}><span>把好表达，</span><span>留给下次用。</span></h1>
             <section id="wordbag-review" ref={reviewPlan} tabIndex={-1} className="wordbag-plan" aria-label="学习与复习">
               <p className="wordbag-scope">当前范围 · {scope}</p>
+              {bookmarks.length > 0 && <div className="flex flex-wrap gap-x-4">
+                {bookmarks.map(bookmark => <button key={bookmark.kind} type="button" className="wordbag-resume ui-link" onClick={() => {
+                  const saved = resumeBatch(words, bookmark.kind);
+                  if (saved) setDeck(saved);
+                  else updateClock(Date.now());
+                }}>{resumeLabels[bookmark.kind]} · 剩 {bookmark.pool.length} 条</button>)}
+              </div>}
               {(fetchedOnce || hasCache) && <div className="wordbag-queue-actions">
                 <button type="button" className={newWords.length ? "ui-button" : "ui-secondary"}
                   onClick={() => startRound(newWords, "learn")} disabled={!newWords.length}>
@@ -305,6 +363,11 @@ function WordBagContent() {
               </div>}
               {!due.length && nextDue && <ReviewDue word={nextDue} />}
               {(fetchedOnce || hasCache) && <div className="wordbag-plan-links">
+                {hasCache && <label className="wordbag-batch-size">每组
+                  <select aria-label="每组条数" value={groupSize} onChange={event => setGroupSize(Number(event.target.value))}>
+                    {[5, 8, 10, 20].map(count => <option key={count} value={count}>{count} 条</option>)}
+                  </select>
+                </label>}
                 {chooseEarly && <button type="button" className="ui-link" onClick={() => startRound(early, "early")}>提前复习 {early.length}</button>}
                 <button type="button" className="ui-link" onClick={() => setRetesting(true)}><RotateCcw size={15} aria-hidden="true" /> 重测已有收藏</button>
               </div>}
@@ -320,17 +383,26 @@ function WordBagContent() {
             }} />
           <section className="wordbag-entries" aria-labelledby="wordbag-entries-title">
             <div className="wordbag-library-tools">
-              <h2 id="wordbag-entries-title">{topic || "全部收藏"} <small>{active.length} 条</small></h2>
+              <h2 id="wordbag-entries-title" ref={entriesHeading} tabIndex={-1}>{topic || "全部收藏"} <small aria-live="polite">{active.length} 条</small></h2>
+              {(hasCache || query) && <div className="wordbag-search">
+                <Search size={17} aria-hidden="true" />
+                <input type="search" ref={searchField} value={query} aria-label="搜索收藏" maxLength={160}
+                  placeholder="搜索英文、释义、来源或话题"
+                  onChange={event => { setQuery(event.target.value); resetPage(); }} />
+                {query && <button type="button" aria-label="清空搜索" onClick={() => {
+                  setQuery(""); resetPage(); searchField.current?.focus();
+                }}><X size={17} aria-hidden="true" /></button>}
+              </div>}
               <WordBagFilters topics={topics} topic={topic} kind={kind} familiarity={familiarity} mode={mode}
-                onTopic={selectTopic} onKind={next => { setKind(next); setOpen(null); }}
-                onFamiliarity={setFamiliarity} onMode={setPreferredMode} />
+                onTopic={selectTopic} onKind={next => { setKind(next); resetPage(); }}
+                onFamiliarity={next => { setFamiliarity(next); resetPage(); }} onMode={setPreferredMode} />
             </div>
             <form className="wordbag-composer" onSubmit={addWord}>
               <div className="wordbag-add">
                 <input
                   aria-label="添加表达"
                   value={newWord}
-                  maxLength={600}
+                  maxLength={MAX_WORD_CHARS}
                   readOnly={adding}
                   onChange={(event) => {
                     setNewWord(event.target.value);
@@ -403,19 +475,19 @@ function WordBagContent() {
             {hasCache &&
               (active.length === 0 ? (
                 <p className="wordbag-state">
-                  {topic && !topicWords.length ? "这个话题还没有收藏。" : "这个筛选下还没有收藏。"}
+                  {term ? "当前范围内没有匹配的收藏。" : topic && !topicWords.length ? "这个话题还没有收藏。" : "这个筛选下还没有收藏。"}
                 </p>
               ) : (
                 <ul className="space-y-3">
-                  {active.map((w) => {
-                    const isOpen = open === w.id;
+                  {visible.map((w) => {
+                    const isOpen = !!open && sameWord(open, w);
                     return (
-                      <li key={w.id} className="card overflow-hidden p-0">
+                      <li key={`${w.id}:${w.created_at}`} className="card overflow-hidden p-0">
                         <button
                           type="button"
                           id={`wordbag-entry-${w.id}`}
                           aria-expanded={isOpen}
-                          onClick={() => setOpen(isOpen ? null : w.id)}
+                          onClick={() => { setPage(currentPage); setOpen(isOpen ? null : w); }}
                           className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left"
                         >
                           <span
@@ -460,7 +532,7 @@ function WordBagContent() {
                             <WordReviewContext word={w} showConversation />
                             <ReviewDue word={w} />
                             <WordTopicEditor key={w.id} word={w} topics={topics} onChange={(next) => {
-                              if (topic && next !== topic) { selectTopic(next); setOpen(w.id); }
+                              if (topic && next !== topic) { selectTopic(next); setOpen(w); }
                             }} />
                             <div className="mt-3 flex flex-wrap gap-2">
                               <button
@@ -472,7 +544,7 @@ function WordBagContent() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => toggleMaster(w.id)}
+                                onClick={() => toggleMaster(w)}
                                 className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-ink"
                               >
                                 <Check className="h-3.5 w-3.5" />{" "}
@@ -480,7 +552,7 @@ function WordBagContent() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => removeWord(w.id)}
+                                onClick={() => removeWord(w)}
                                 className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-[#e6503d]"
                               >
                                 <Trash2 className="h-3.5 w-3.5" /> 删除
@@ -493,6 +565,11 @@ function WordBagContent() {
                   })}
                 </ul>
               ))}
+          {pages > 1 && <nav className="wordbag-pagination" aria-label="收藏翻页">
+            <button type="button" className="ui-secondary" disabled={!currentPage} onClick={() => changePage(currentPage - 1)}>上一页</button>
+            <span aria-live="polite">第 {currentPage + 1} / {pages} 页</span>
+            <button type="button" className="ui-secondary" disabled={currentPage + 1 === pages} onClick={() => changePage(currentPage + 1)}>下一页</button>
+          </nav>}
           {hasCache && <div className="wordbag-scene-link">
             <Link className="ui-link" to="/scenes">去场景里试试 <ArrowUpRight size={15} aria-hidden="true" /></Link>
           </div>}
@@ -583,7 +660,7 @@ function WordTopicEditor({ word, topics, onChange }: { word: Word; topics: strin
     setPending(true); setFailed(false);
     const generation = getAuthGeneration();
     try {
-      await save(word.id, value.trim() || null);
+      await save(word, value.trim() || null);
       if (generation === getAuthGeneration()) { setValue(undefined); onChange(topicOf({ ...word, topic: value.trim() })); }
     } catch { if (generation === getAuthGeneration()) setFailed(true); }
     finally { if (generation === getAuthGeneration()) setPending(false); }

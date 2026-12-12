@@ -11,7 +11,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variants: Record<Variant, string> = {
   primary:
-    "bg-coral text-primary-fg shadow-pop hover:brightness-105 active:translate-y-[2px] active:shadow-pressed",
+    "bg-coral-deep text-primary-fg shadow-pop hover:brightness-105 active:translate-y-[2px] active:shadow-pressed",
   soft: "border-2 border-border bg-surface text-ink shadow-soft hover:-translate-y-0.5 active:translate-y-0",
   ghost: "text-ink hover:bg-surface-2",
 };
