@@ -1,3 +1,4 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -5,12 +6,14 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.api.chat import get_client
-from app.db import SessionLocal
+from app.core.security import create_token
+from app.db import SessionLocal, engine, get_db
 from app.main import app
 from app.models.progress import LearningEvent
+from app.models.user import User
 from app.models.word import WordEntry
 from app.services import progress, words
 
@@ -20,6 +23,91 @@ client = TestClient(app, headers={"X-Client-Id": "test-word-device"})
 class _StubDefine:
     async def chat(self, messages, **_kwargs):
         return json.dumps({"meaning": "测试释义", "example": "This is a test."})
+
+
+class _WordProvider:
+    def __init__(self, during_request):
+        self.during_request = during_request
+
+    async def chat(self, messages, **_kwargs):
+        self.during_request()
+        exercise = json.loads(messages[-1]["content"])
+        if "expression" in exercise:
+            return '{"meaning":"换乘","example":"Where should I transfer?"}'
+        if "answer" in exercise:
+            return '{"verdict":"equivalent","feedback":"意思一致。"}'
+        if "translation" in exercise:
+            return '{"equivalent":true}'
+        return '{"translation":"换乘"}'
+
+
+def _word_request(route, headers):
+    if route == "add":
+        return "/api/words", {"text": "transfer"}
+    saved = client.post("/api/words", headers=headers, json={
+        "text": "transfer", "meaning": "换乘", "defer_definition": True,
+    }).json()
+    payload = {"created_at": saved["created_at"]}
+    if route == "translation":
+        payload["answer"] = "change trains"
+    return f"/api/words/{saved['id']}/{route}", payload
+
+
+@pytest.mark.parametrize("route", ["add", "definition", "translation-prompt", "translation"])
+def test_word_provider_waits_without_a_transaction_and_sql_runs_off_the_event_loop(monkeypatch, route):
+    headers = {"X-Client-Id": uuid4().hex}
+    path, payload = _word_request(route, headers)
+    transactions = []
+    blocking_sql = []
+
+    def record_database_work(*_args):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        blocking_sql.append(True)
+
+    with SessionLocal() as db:
+        monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+        provider = _WordProvider(lambda: transactions.append(db.in_transaction()))
+        monkeypatch.setitem(app.dependency_overrides, get_client, lambda: provider)
+        events = ("before_cursor_execute", "commit", "rollback")
+        for name in events:
+            event.listen(engine, name, record_database_work)
+        try:
+            response = client.post(path, headers=headers, json=payload)
+        finally:
+            for name in events:
+                event.remove(engine, name, record_database_work)
+    assert response.is_success
+    assert transactions and not any(transactions)
+    assert not blocking_sql
+
+
+@pytest.mark.parametrize("route", ["add", "definition", "translation-prompt", "translation"])
+def test_revoked_login_discards_the_word_provider_result(monkeypatch, route):
+    with SessionLocal() as db:
+        user = User(email=f"{uuid4().hex}@example.test", password_hash="unused")
+        db.add(user)
+        db.commit()
+        token = create_token(user.id, user.auth_version)
+    headers = {"Authorization": f"Bearer {token}"}
+    path, payload = _word_request(route, headers)
+    before = client.get("/api/words", headers=headers).json()
+
+    def revoke_login():
+        with SessionLocal() as other:
+            progress.lock_owner(other, f"u:{user.id}")
+            other.get(User, user.id).auth_version = uuid4().hex
+            other.commit()
+
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: _WordProvider(revoke_login))
+    response = client.post(path, headers=headers, json=payload)
+    assert response.status_code == 401
+    with SessionLocal() as db:
+        current = db.get(User, user.id)
+        valid = {"Authorization": f"Bearer {create_token(current.id, current.auth_version)}"}
+    assert client.get("/api/words", headers=valid).json() == before
 
 
 def test_add_list_master_delete():
@@ -123,6 +211,22 @@ def test_automatic_definition_respects_meaning_cleared_during_its_request(monkey
     result = client.post(f"/api/words/{saved['id']}/definition", headers=owner, json={"created_at": saved["created_at"]})
     assert result.status_code == 200
     assert result.json() == {**saved, "meaning": "", "example": "We have a short layover."}
+
+
+def test_definition_cannot_attach_to_changed_english_text(monkeypatch):
+    headers = {"X-Client-Id": uuid4().hex}
+    path, payload = _word_request("definition", headers)
+
+    def change_expression():
+        with SessionLocal() as db:
+            entry, = words.list_words(db, headers["X-Client-Id"])
+            entry.text = "change jobs"
+            db.commit()
+
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: _WordProvider(change_expression))
+    assert client.post(path, headers=headers, json=payload).status_code == 404
+    current, = client.get("/api/words", headers=headers).json()
+    assert current["text"] == "change jobs" and current["example"] == ""
 
 
 def test_custom_topic_lifecycle_keeps_collection_ids_and_review_data():
@@ -430,7 +534,7 @@ def test_translation_prompt_checks_owner_and_creation_before_calling_provider(mo
         assert client.post(path + "/translation", headers=headers, json={**identity, "answer": "Bye"}).status_code == 404
 
 
-@pytest.mark.parametrize("change", ["moved", "recycled"])
+@pytest.mark.parametrize("change", ["moved", "recycled", "meaning"])
 def test_translation_preparation_cannot_write_after_the_identity_changes(monkeypatch, change):
     owner, other_owner = uuid4().hex, uuid4().hex
     headers = {"X-Client-Id": owner}
@@ -448,6 +552,8 @@ def test_translation_preparation_cannot_write_after_the_identity_changes(monkeyp
                 original = other_session.get(WordEntry, saved["id"])
                 if change == "moved":
                     original.client_id = other_owner
+                elif change == "meaning":
+                    original.meaning = "下周再见。"
                 else:
                     later = original.created_at + timedelta(microseconds=1)
                     other_session.delete(original)
@@ -463,6 +569,66 @@ def test_translation_preparation_cannot_write_after_the_identity_changes(monkeyp
     assert result.status_code == 200 and result.json() == {"translation": None}
     with SessionLocal() as db:
         assert db.get(WordEntry, saved["id"]).review_translation is None
+
+
+@pytest.mark.parametrize("auto_define", [False, True])
+def test_review_translation_is_invalidated_only_when_the_meaning_changes(monkeypatch, auto_define):
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "transfer", "meaning": "" if auto_define else "调动", "defer_definition": True,
+    }).json()
+    path = f"/api/words/{saved['id']}"
+    identity = {"created_at": saved["created_at"]}
+    with SessionLocal() as db:
+        db.get(WordEntry, saved["id"]).review_translation = "旧题面"
+        db.commit()
+    unchanged = client.patch(path, headers=owner, json={
+        **identity, "example": "Where should I transfer?", "meaning": f" {saved['meaning']} ",
+    })
+    assert unchanged.json()["review_translation"] == "旧题面"
+    if auto_define:
+        monkeypatch.setitem(app.dependency_overrides, get_client, _StubDefine)
+        changed = client.post(path + "/definition", headers=owner, json=identity)
+    else:
+        changed = client.patch(path, headers=owner, json={**identity, "meaning": "换乘"})
+    assert changed.is_success and changed.json()["meaning"] != saved["meaning"]
+    assert changed.json()["review_translation"] is None
+    assert client.get("/api/words", headers=owner).json() == [changed.json()]
+
+
+@pytest.mark.parametrize("meaning", ["换乘", "长" * 1199 + " 旧释义"], ids=["normal", "legacy-long"])
+def test_grading_requires_the_prompt_the_learner_saw_when_provided(meaning):
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "transfer", "meaning": meaning, "defer_definition": True,
+    }).json()
+    path = f"/api/words/{saved['id']}/translation"
+    body = {"answer": "transfer", "created_at": saved["created_at"]}
+    stale = client.post(path, headers=owner, json={**body, "expected_prompt": "调动"})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "word_changed"
+    current = client.post(path, headers=owner, json={**body, "expected_prompt": meaning[:1200]})
+    assert current.status_code == 200 and current.json()["verdict"] == "equivalent"
+
+
+@pytest.mark.parametrize("change", ["meaning", "review_translation", "text"])
+def test_grading_discards_a_verdict_if_the_exercise_changes_during_inference(monkeypatch, change):
+    owner = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=owner, json={
+        "text": "transfer", "meaning": "换乘", "defer_definition": True,
+    }).json()
+
+    def edit_word():
+        with SessionLocal() as db:
+            progress.lock_owner(db, owner["X-Client-Id"])
+            entry = db.get(WordEntry, saved["id"])
+            setattr(entry, change, "switch roles" if change == "text" else "调动")
+            db.commit()
+
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: _WordProvider(edit_word))
+    grade = client.post(f"/api/words/{saved['id']}/translation", headers=owner, json={
+        "created_at": saved["created_at"], "expected_prompt": "换乘", "answer": "change trains",
+    })
+    assert grade.status_code == 409 and grade.json()["detail"]["code"] == "word_changed"
 
 
 @pytest.mark.parametrize(("meaning", "reference", "answer"), [
@@ -694,6 +860,45 @@ def test_spaced_first_pass_promotes_only_when_due_and_serializes_concurrent_revi
     }).status_code == 409
 
 
+@pytest.mark.parametrize("recall", ["first", "second", "guided", "missed", "skipped"])
+def test_review_records_one_recall_outcome_across_retries_and_registration(recall):
+    guest = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=guest, json={"text": "invoice", "defer_definition": True}).json()
+    path = f"/api/words/{saved['id']}/review"
+    body = {"remembered": recall in ("first", "second"), "activity": "learn", "recall": recall,
+            "client_request_id": "one-review", "created_at": saved["created_at"]}
+    result = client.post(path, headers=guest, json=body)
+    assert result.is_success
+    registration = client.post("/api/auth/register", headers=guest, json={
+        "email": f"{uuid4().hex}@example.test", "password": "review-recall-claim",
+    }).json()
+    account = {"Authorization": f"Bearer {registration['token']}"}
+    assert client.post(path, headers=account, json=body).json() == result.json()
+    with SessionLocal() as db:
+        events = db.execute(select(LearningEvent.event_type, LearningEvent.kind).where(
+            LearningEvent.client_id == f"u:{registration['user']['id']}",
+        ).order_by(LearningEvent.event_type)).all()
+        assert events == [("word_collected", None), ("word_reviewed", recall)]
+    changed = {**body, "recall": "second" if recall == "first" else "first"}
+    assert client.post(path, headers=account, json=changed).status_code == 409
+
+
+def test_review_rejects_unknown_recall_and_keeps_legacy_receipts_unclassified():
+    guest = {"X-Client-Id": uuid4().hex}
+    saved = client.post("/api/words", headers=guest, json={"text": "receipt", "defer_definition": True}).json()
+    path = f"/api/words/{saved['id']}/review"
+    body = {"remembered": True, "activity": "learn_confirm", "created_at": saved["created_at"],
+            "client_request_id": "older-server"}
+    assert client.post(path, headers=guest, json={**body, "recall": "unverified"}).status_code == 422
+    original = client.post(path, headers=guest, json=body)
+    assert original.status_code == 200
+    assert client.post(path, headers=guest, json={**body, "recall": "first"}).json() == original.json()
+    with SessionLocal() as db:
+        assert db.scalars(select(LearningEvent.kind).where(
+            LearningEvent.client_id == guest["X-Client-Id"], LearningEvent.event_type == "word_reviewed",
+        )).all() == [None]
+
+
 @pytest.mark.parametrize(("activity", "remembered", "uncertain"), [
     ("learn", True, False),
     ("due", False, False),
@@ -876,7 +1081,8 @@ def test_review_missing_404():
     assert client.post("/api/words/999999/review", json={"remembered": True}).status_code == 404
 
 
-def test_stale_word_rating_cannot_attach_to_a_reused_id():
+@pytest.fixture
+def recollected_word():
     owner = uuid4().hex
     headers = {"X-Client-Id": owner}
     item = {"text": "in another lifetime", "meaning": "在另一个时间", "example": "In another lifetime."}
@@ -891,6 +1097,50 @@ def test_stale_word_rating_cannot_attach_to_a_reused_id():
         db.commit()
 
     before, = client.get("/api/words", headers=headers).json()
+    return headers, path, original, before
+
+
+@pytest.mark.parametrize("changes", [{"topic": "旅行"}, {"mastered": True}, None])
+def test_recollected_word_requires_its_own_creation_time_for_edit_or_delete(recollected_word, changes):
+    headers, path, original, current = recollected_word
+
+    def mutate(identity):
+        if changes is None:
+            return client.delete(path, headers=headers, params=identity)
+        return client.patch(path, headers=headers, json={**changes, **identity})
+
+    for identity in ({"created_at": original["created_at"]}, {}):
+        stale = mutate(identity)
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "word_changed"
+        assert client.get("/api/words", headers=headers).json() == [current]
+
+    assert mutate({"created_at": current["created_at"]}).is_success
+    expected = [] if changes is None else [{**current, **changes}]
+    assert client.get("/api/words", headers=headers).json() == expected
+
+
+@pytest.mark.parametrize("action", ["delete", "master"])
+def test_previously_loaded_entry_cannot_mutate_a_replacement_after_locking(action):
+    owner = uuid4().hex
+    with SessionLocal() as db:
+        original = words.create_word(db, owner, "transfer", "", "换乘", "")
+        with SessionLocal() as other:
+            replacement = other.get(WordEntry, original.id)
+            replacement.created_at += timedelta(microseconds=1)
+            other.commit()
+        with pytest.raises(words.WordChanged):
+            if action == "delete":
+                words.delete_word(db, original)
+            else:
+                words.set_mastered(db, original, True)
+    with SessionLocal() as check:
+        assert check.get(WordEntry, replacement.id).mastered is False
+
+
+def test_stale_word_rating_cannot_attach_to_a_reused_id(recollected_word):
+    headers, path, original, before = recollected_word
+    owner = headers["X-Client-Id"]
     body = {"remembered": True, "client_request_id": "first-delivery-old-card"}
     assert client.post(path + "/review", headers=headers, json={**body, "created_at": original["created_at"]}).status_code == 409
     assert client.post(path + "/review", headers=headers, json=body).status_code == 409
@@ -904,6 +1154,15 @@ def test_stale_word_rating_cannot_attach_to_a_reused_id():
     assert client.post(path + "/review", headers=headers, json=fresh).json() == applied.json()
     with SessionLocal() as db:
         assert len(db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner, LearningEvent.event_type == "word_reviewed")).all()) == 1
+
+
+def test_grading_an_ambiguous_legacy_id_requires_the_current_card(recollected_word):
+    headers, path, _, current = recollected_word
+    body = {"answer": current["text"]}
+    stale = client.post(path + "/translation", headers=headers, json=body)
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "word_changed"
+    fresh = client.post(path + "/translation", headers=headers, json={**body, "created_at": current["created_at"]})
+    assert fresh.status_code == 200 and fresh.json()["verdict"] == "equivalent"
 
 
 def test_add_is_idempotent_and_stores_kind():

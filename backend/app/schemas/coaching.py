@@ -27,6 +27,7 @@ class CoachingPattern(BaseModel):
 
 class CoachingSnapshot(BaseModel):
     revision: str
+    practice_expression: str | None = None
     examples: list[CoachingExample]
     queued_examples: list[CoachingExample] = Field(default_factory=list)
     patterns: list[CoachingPattern]

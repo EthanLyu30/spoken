@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy.orm import Session
 
 from app import db as database
@@ -36,6 +36,139 @@ def _payload():
             {"key": "grammar", "label_en": "Grammar", "label_zh": "语法", "score": 80},
         ],
     }
+
+
+def test_older_history_uses_date_and_id_and_stays_in_the_current_owner():
+    from datetime import datetime
+    from app.models.practice import PracticeRecord
+    owner = "history-" + uuid4().hex
+    when = datetime(2026, 12, 11, 6, 7, 8, 92143)
+    with database.SessionLocal() as db:
+        for key in (owner, "other-" + owner, owner, owner):
+            db.add(PracticeSession(client_id=key, scenario_id="hotel", created_at=when))
+            db.add(PracticeRecord(client_id=key, kind="pronunciation", created_at=when, score=80))
+        db.commit()
+    with TestClient(app, headers={"X-Client-Id": owner}) as history:
+        for path in ("/api/sessions", "/api/practice"):
+            first = history.get(path, params={"limit": 2}).json()
+            assert len(first) == 2 and first[0]["id"] > first[1]["id"]
+            cursor = {"before_at": first[-1]["created_at"], "before_id": first[-1]["id"]}
+            next_page = history.get(path, params=cursor).json()
+            assert len(next_page) == 1 and next_page[0]["id"] < first[1]["id"]
+            assert history.get(path, params={"before_at": when.isoformat()}).status_code == 422
+
+
+@pytest.mark.skipif(database.engine.dialect.name != "sqlite", reason="SQLite stores legacy dates as text")
+@pytest.mark.parametrize("resource", ["sessions", "practice"])
+def test_sqlite_history_cursor_preserves_microseconds_across_legacy_timestamps(resource):
+    from datetime import datetime, timedelta
+    from app.models.practice import PracticeRecord
+
+    owner = uuid4().hex
+    model = PracticeSession if resource == "sessions" else PracticeRecord
+    fields = {"scenario_id": "cafe"} if resource == "sessions" else {"kind": "pronunciation"}
+    when = datetime(2026, 12, 11, 6, 7, 8)
+    with database.SessionLocal() as db:
+        rows = [model(client_id=owner, created_at=when + timedelta(microseconds=delta), **fields)
+                for delta in (2, 1, 0, 0, -1, 0)]
+        db.add_all(rows)
+        db.flush()
+        ids = [row.id for row in rows]
+        # Preserve raw encodings that the current ORM would otherwise normalize.
+        db.connection().exec_driver_sql(f"UPDATE {model.__tablename__} SET created_at = ? WHERE id = ?", [
+            ("2026-12-11 06:07:08", ids[3]), ("2026-12-11T14:07:08.000+08:00", ids[5]),
+        ])
+        db.commit()
+
+    history = TestClient(app, headers={"X-Client-Id": owner})
+    path = f"/api/{resource}"
+    expected = [ids[i] for i in (0, 1, 5, 3, 2, 4)]
+    if resource == "sessions":
+        overview = history.get("/api/progress/sessions").json()
+        assert [row["id"] for row in overview["sessions"]] == expected
+    params = {"limit": 1}
+    for expected_id in expected:
+        row, = history.get(path, params=params).json()
+        assert row["id"] == expected_id
+        identity = {"created_at": row["created_at"]}
+        assert history.get(f"{path}/{expected_id}", params=identity).status_code == 200
+        params.update(before_at=row["created_at"], before_id=expected_id)
+        if expected_id == ids[5]:
+            # The timestamp and ID alone must suffice after a concurrent delete.
+            assert history.delete(f"{path}/{expected_id}", params=identity).status_code == 204
+    assert history.get(path, params=params).json() == []
+
+
+def test_saved_sentences_and_their_context_survive_history_rolloff():
+    from app.services import sessions
+    owner = "marked-" + uuid4().hex
+    history = TestClient(app, headers={"X-Client-Id": owner})
+    favorite = dict(original="A latte please.", suggestion="", note="", turn_index=1,
+                    self_marked=True, marked=True)
+    first = history.post("/api/sessions", json={**_payload(), "corrections": [favorite]}).json()
+    old = history.post("/api/sessions", json=_payload()).json()
+    recent = history.post("/api/sessions", json=_payload()).json()
+    with database.SessionLocal() as db:
+        sessions.prune_sessions(db, owner, keep=1)
+    saved = history.get("/api/sessions/" + str(first["id"]))
+    assert saved.status_code == 200
+    assert saved.json()["messages"] == first["messages"]
+    assert history.get("/api/sessions/" + str(old["id"])).status_code == 404
+    assert history.get("/api/sessions/" + str(recent["id"])).status_code == 200
+    assert history.delete("/api/sessions/" + str(first["id"]), params={"created_at": first["created_at"]}).status_code == 204
+
+
+def test_pruning_filters_marked_history_in_sql_after_counting_the_recent_window():
+    from datetime import datetime
+    from app.models.session import SkillScore, Turn
+    from app.services import sessions
+
+    owner = "prune-" + uuid4().hex
+    when = datetime(2026, 12, 11, 6, 7, 8, 92143)
+    fix = dict(original="latte", suggestion="a latte", note="", turn_index=1, category="articles")
+    marked = {**fix, "marked": True}
+    unmarked = {**fix, "marked": False}
+
+    # All timestamps tie. The newest marked row must still occupy one of the two
+    # recent slots, and a mark after an invalid legacy entry must be respected.
+    def row(corrections, client=owner):
+        return PracticeSession(client_id=client, scenario_id="cafe", created_at=when, corrections=corrections)
+
+    retained = [row(["legacy", unmarked, marked]) for _ in range(40)]
+    retained.append(row([{**fix, "marked": "YES"}]))
+    foreign = row([], "other-" + owner)
+    malformed = row({"unexpected": marked})
+    expired = row([None, "legacy", fix, unmarked])
+    expired.turns = [Turn(idx=0, role="user", content="A latte please.")]
+    expired.scores = [SkillScore(key="fluency", label_en="Fluency", label_zh="流利度", score=82)]
+    recent = [row([]), row([marked])]
+    with database.SessionLocal() as db:
+        db.add_all([foreign, malformed, *retained, expired, *recent])
+        db.commit()
+
+    with database.SessionLocal() as db:
+        loaded = set()
+
+        @event.listens_for(db, "loaded_as_persistent")
+        def record_load(_session, instance):
+            if isinstance(instance, PracticeSession):
+                loaded.add(instance.id)
+                assert "corrections" in inspect(instance).unloaded
+
+        sessions.prune_sessions(db, owner, keep=2)
+        assert loaded <= {expired.id, malformed.id}
+        assert set(db.scalars(select(PracticeSession.id).where(PracticeSession.client_id == owner))) == {
+            item.id for item in retained + recent
+        }
+        assert db.scalar(select(PracticeSession.id).where(PracticeSession.id == foreign.id)) == foreign.id
+        assert db.scalar(select(Turn.id).where(Turn.session_id == expired.id)) is None
+        assert db.scalar(select(SkillScore.id).where(SkillScore.session_id == expired.id)) is None
+
+    with database.SessionLocal() as db:
+        db.get(PracticeSession, retained[0].id).corrections = [unmarked]
+        db.commit()
+        sessions.prune_sessions(db, owner, keep=2)
+        assert db.get(PracticeSession, retained[0].id) is None
 
 
 def test_save_then_get_session():

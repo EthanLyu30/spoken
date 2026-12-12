@@ -30,6 +30,10 @@ class LearningEvent(Base):
     word_text: Mapped[str | None] = mapped_column(String(600), nullable=True)
 
 
+review_source_index = Index("ix_learning_events_owner_type_source", LearningEvent.client_id,
+                            LearningEvent.event_type, LearningEvent.source_id)
+
+
 class EarnedBadge(Base):
     __tablename__ = "earned_badges"
     client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -38,10 +42,11 @@ class EarnedBadge(Base):
 
 
 class ProgressOwner(Base):
-    """A transaction lock, never a mutable progress counter."""
+    """A transaction lock and the local day/zone of a completed review award check."""
 
     __tablename__ = "progress_owners"
     client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    review_awards_window: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class GuestClaim(Base):

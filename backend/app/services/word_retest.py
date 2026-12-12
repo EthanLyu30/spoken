@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models.word import WordEntry
 from app.models.word_retest import WordRetest, WordRetestItem
-from app.schemas.word import Word, WordSource
+from app.schemas.word import Word, WordRecall, WordSource
 from app.schemas.word_retest import Rating, RetestItem, RetestLearningSnapshot, RetestRound, RetestState, StartRetest
 from app.services import progress, scene_bookmarks, words
 
@@ -172,7 +172,7 @@ def _reinforce(db: Session, owner: str, item: WordRetestItem, *, live: bool) -> 
 
 def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating, timezone: str,
          *, followup: bool = False, spaced: bool = False,
-         learning_snapshot: RetestLearningSnapshot | None = None) -> RetestRound:
+         learning_snapshot: RetestLearningSnapshot | None = None, recall: WordRecall | None = None) -> RetestRound:
     progress.lock_owner(db, owner)
     retest = _current(db, owner)
     item = db.get(WordRetestItem, (retest_id, position)) if retest and retest.id == retest_id else None
@@ -206,13 +206,14 @@ def rate(db: Session, owner: str, retest_id: str, position: int, rating: Rating,
                     entry.mastered = False
                 activity = "retest" if spaced or queue_followup else None
             words.apply_locked_review(db, entry, rating == "familiar", timezone,
-                                      uncertain=rating == "uncertain", commit=False, activity=activity)
+                                      uncertain=rating == "uncertain", commit=False, activity=activity, recall=recall)
     db.flush()
     result = _describe(db, owner)
     assert result is not None
     confirmed = item.reinforced if rating == "reinforced" else item.rating == rating
     if entry is not None and confirmed:
         result.confirmed_rating = rating
+        result.updated_word = Word.model_validate(entry)
     db.commit()
     return _visible_round(result, spaced=spaced)
 

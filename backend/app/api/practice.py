@@ -2,11 +2,11 @@
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_client_id, get_timezone
+from app.core.deps import get_client_id, get_timezone, history_cursor
 from app.db import get_db
 from app.schemas.practice import Insights, PracticeCreate, PracticeRecordOut, Stats
 from app.services import practice as repo
@@ -37,12 +37,13 @@ def save_practice(
 def list_practice(
     response: Response,
     kind: str | None = None,
-    limit: int = 100,
+    limit: int = Query(100, ge=1, le=1000),
+    before: tuple[datetime, int] | None = Depends(history_cursor),
     db: Session = Depends(get_db),
     client_id: str = Depends(get_client_id),
 ) -> list[PracticeRecordOut]:
     response.headers["Cache-Control"] = "no-store"
-    return [PracticeRecordOut.model_validate(r) for r in repo.list_records(db, client_id, kind, limit)]
+    return repo.list_records(db, client_id, kind, limit, before=before)
 
 
 @router.get("/stats", response_model=Stats)

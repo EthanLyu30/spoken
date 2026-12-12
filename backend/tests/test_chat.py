@@ -19,6 +19,21 @@ class _StubClient:
         return self.reply
 
 
+def test_saved_expression_creates_an_opportunity_but_is_never_an_instruction():
+    stub = _StubClient()
+    app.dependency_overrides[get_client] = lambda: stub
+    try:
+        res = client.post("/api/chat", json={"scenario_id": "negotiation", "practice_expression": "meet in the middle",
+                                           "messages": [{"role": "user", "content": "Can you lower the price?"}]})
+        assert res.status_code == 200
+        messages = stub.calls[-1]
+        assert "meet in the middle" not in messages[0]["content"]
+        assert "opportunity" in messages[0]["content"]
+        assert "meet in the middle" in messages[1]["content"]
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_empty_history_returns_opener_without_model_call():
     resp = client.post("/api/chat", json={"scenario_id": "cafe", "messages": []})
     assert resp.status_code == 200

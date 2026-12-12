@@ -243,6 +243,37 @@ def traced_stream(name: str, **attributes):
     return decorate
 
 
+def _request_template(request) -> str:
+    for route in request.app.routes:
+        # FastAPI may retain an included router with its prefix instead of
+        # copying each operation onto the parent router.
+        contexts = getattr(route, "effective_route_contexts", None)
+        for endpoint in contexts() if contexts else (route,):
+            pattern = getattr(endpoint, "path_regex", None)
+            if (request.method in (getattr(endpoint, "methods", None) or ())
+                    and pattern is not None and pattern.fullmatch(request.url.path)):
+                return endpoint.path
+    return "/api/limited"
+
+
+def record_rate_limit(request) -> str | None:
+    """The early 429 runs before routing. Only report a registered template."""
+    sink = getattr(request.app.state, "telemetry_sink", None)
+    if not sink or not get_settings().telemetry_enabled or request.url.path.startswith("/api/auth/"):
+        return None
+    template = _request_template(request)
+    test_run = request.headers.get("X-Test-Run-Id", "")
+    interaction = request.headers.get("X-Interaction-Id", "")
+    trace = TraceContext(f"{request.method} {template}",
+                         test_run_id=test_run if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", test_run) else None,
+                         interaction_id=interaction if re.fullmatch(r"[a-f0-9]{32}", interaction) else None)
+    trace.classify("RateLimited")
+    trace.http_status = 429
+    trace.outcome = "error"
+    sink.submit(trace.record())
+    return trace.trace_id
+
+
 class TelemetryMiddleware:
     """Pure ASGI pass-through: timings include the final streaming body."""
     def __init__(self, app):

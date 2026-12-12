@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from app.api.chat import get_client
-from app.core.deps import get_client_id, get_timezone
+from app.core.deps import get_client_id, get_timezone, history_cursor
 from app.core.observability import trace_classify
 from app.db import get_db
 from app.models.session import PracticeSession
@@ -16,6 +16,7 @@ from app.schemas.coaching import CoachingPlan, CoachingSnapshot, GrammarStatisti
 from app.schemas.feedback import Correction, SkillScore
 from app.schemas.session import CorrectionPracticeSelection, CustomSceneLookup, ExpiredSessionReceipt, ProgressSessions, SaveSessionRequest, SessionDetail, SessionSummary
 from app.services import sessions as repo
+from app.services import study
 from app.services.coaching import UnsupportedPracticeTarget, coaching_snapshot, generate_plan, select_plan_targets
 from app.services.corrections import read_corrections
 from app.services.deepseek import DeepSeekClient, DeepSeekError
@@ -61,10 +62,11 @@ def save_session(
 
 @router.get("/sessions", response_model=list[SessionSummary])
 def list_sessions(
-    response: Response, db: Session = Depends(get_db), client_id: str = Depends(get_client_id)
+    response: Response, db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
+    limit: int = Query(50, ge=1, le=100), before: tuple[datetime, int] | None = Depends(history_cursor),
 ) -> list[SessionSummary]:
     response.headers["Cache-Control"] = "no-store"
-    return [SessionSummary.model_validate(s) for s in repo.list_sessions(db, client_id)]
+    return [SessionSummary.model_validate(s) for s in repo.list_sessions(db, client_id, limit, before=before)]
 
 
 @router.get("/sessions/{session_id}", response_model=SessionDetail)
@@ -113,11 +115,25 @@ def progress_sessions(
     return ProgressSessions.model_validate(repo.progress_sessions(db, client_id))
 
 
+@router.get("/progress/study")
+def study_plan(response: Response, db: Session = Depends(get_db), client_id: str = Depends(get_client_id)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return study.study_plan(db, client_id)
+
+
+@router.get("/progress/outcomes")
+def learning_outcomes(response: Response, db: Session = Depends(get_db), client_id: str = Depends(get_client_id)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return study.learning_outcomes(db, client_id)
+
+
 @router.get("/progress/coaching", response_model=CoachingSnapshot)
 def get_coaching(response: Response, scene: str | None = Query(default=None, max_length=64),
                  db: Session = Depends(get_db), client_id: str = Depends(get_client_id)) -> CoachingSnapshot:
     response.headers["Cache-Control"] = "no-store"
     snapshot = coaching_snapshot(db, client_id, scene)
+    if scene:
+        snapshot.practice_expression = study.practice_expression(db, client_id, scene)
     _, targets = select_plan_targets(snapshot)
     snapshot.can_generate_plan = bool(targets)
     return snapshot
@@ -127,7 +143,9 @@ def get_coaching(response: Response, scene: str | None = Query(default=None, max
 def get_custom_coaching(body: CustomSceneLookup, response: Response, db: Session = Depends(get_db),
                         client_id: str = Depends(get_client_id)) -> CoachingSnapshot:
     response.headers["Cache-Control"] = "private, no-store"
-    return coaching_snapshot(db, client_id, custom=body.custom)
+    snapshot = coaching_snapshot(db, client_id, custom=body.custom)
+    snapshot.practice_expression = study.practice_expression(db, client_id, "custom", f"custom-{body.custom.identity()}")
+    return snapshot
 
 
 @router.get("/progress/grammar", response_model=GrammarStatistics)

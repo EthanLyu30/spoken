@@ -179,6 +179,44 @@ def test_percentiles_unknown_usage_and_cancelled_denominator_are_not_faked():
         assert empty['latency']['p95'] is None
 
 
+def test_rate_limited_request_is_visible_and_redacted(monkeypatch):
+    from app.core.config import get_settings
+    with TestClient(app) as client:
+        owner = account(client, admin=True)
+        monkeypatch.setattr(get_settings(), "database_url", "postgresql://test-only")
+        monkeypatch.setattr("app.main.limiter.allow", lambda *a, **kw: False)
+        response = client.post("/api/words/721095/translation?secret=private", json={})
+        assert response.status_code == 429
+        assert "retry-after" in response.headers
+        trace = client.get("/api/admin/traces/" + response.headers["x-trace-id"], headers=owner).json()
+        assert trace["http_status"] == 429 and trace["error_type"] == "RateLimited"
+        assert trace["operation"] == "POST /api/words/{word_id}/translation"
+        assert "721095" not in str(trace) and "private" not in str(trace)
+        overview = client.get("/api/admin/overview", headers=owner, params={"operation": trace["operation"]}).json()
+        assert overview["rate_limited"] >= 1
+
+
+def test_page_vitals_and_mic_counts_are_separate_and_content_free():
+    release = uuid.uuid4().hex
+    with TestClient(app) as client:
+        owner = account(client, admin=True)
+        for operation, value, outcome in [("page.lcp", 310, "ok"), ("page.inp", 44, "ok"),
+                                          ("page.cls", 0, "ok"), ("page.load", 50, "ok"),
+                                          ("page.load", 5000, "error"), ("mic.start", 25, "error")]:
+            body = {"operation": operation, "duration_ms": value, "release": release, "outcome": outcome}
+            if operation == "page.cls":
+                body["layout_shift"] = 0.075
+            assert client.post("/api/telemetry/client", json=body).status_code == 202
+        assert client.post("/api/telemetry/client", json={**body, "layout_shift": 1}).status_code == 422
+        assert client.post("/api/telemetry/client", json={**body, "url": "private"}).status_code == 422
+        summary = client.get("/api/admin/overview", headers=owner, params={"release": release, "source": "browser"}).json()
+        values = summary["page_quality"]
+        assert values["lcp_p75_ms"] == 310 and values["inp_p75_ms"] == 44
+        assert values["cls_p75"] == 0.075
+        assert values["route"] == {"attempts": 2, "failed": 1}
+        assert values["mic"] == {"attempts": 1, "failed": 1}
+
+
 def test_business_request_captured_with_route_template_and_without_content():
     with TestClient(app) as client:
         owner = account(client, admin=True)

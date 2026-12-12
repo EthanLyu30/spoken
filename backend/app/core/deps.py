@@ -1,12 +1,28 @@
 """Shared FastAPI dependencies."""
 
-from fastapi import Depends, Header, HTTPException, Request
+from datetime import datetime, timezone
+
+from fastapi import Depends, Header, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_account_token
 from app.db import get_db
 from app.models.progress import GuestClaim
 from app.models.user import User
+
+
+def history_cursor(before_at: datetime | None = None,
+                   before_id: int | None = Query(None, gt=0, le=2**63 - 1)) -> tuple[datetime, int] | None:
+    if before_at is None and before_id is None:
+        return None
+    if before_at is None or before_id is None:
+        raise HTTPException(422, "请同时提供记录时间和编号。")
+    if before_at.tzinfo is not None:
+        try:
+            before_at = before_at.astimezone(timezone.utc).replace(tzinfo=None)
+        except OverflowError as exc:
+            raise HTTPException(422, "记录时间无效。") from exc
+    return before_at, before_id
 
 
 def get_timezone(x_timezone: str | None = Header(default=None, alias="X-Timezone")) -> str:

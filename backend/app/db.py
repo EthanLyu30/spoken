@@ -116,9 +116,28 @@ def init_db() -> None:
     _migrate_telemetry_errors()
     _migrate_feedback_payouts()
     _migrate_retest_reinforcement()
+    _migrate_review_awards()
     from app.services.progress import backfill_progress
 
     backfill_progress(engine)
+
+
+def _migrate_review_awards() -> None:
+    """Existing tables need the checkpoint column and the owner-scoped source index."""
+    from sqlalchemy import inspect
+    from sqlalchemy.schema import CreateIndex
+    from app.models.progress import review_source_index
+
+    with engine.begin() as conn:
+        if conn.dialect.name == "sqlite":
+            # Serialize the column check with concurrent initializers.
+            if not conn.connection.dbapi_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if "review_awards_window" not in {c["name"] for c in inspect(conn).get_columns("progress_owners")}:
+                conn.exec_driver_sql("ALTER TABLE progress_owners ADD COLUMN review_awards_window VARCHAR(128)")
+        else:
+            conn.exec_driver_sql("ALTER TABLE progress_owners ADD COLUMN IF NOT EXISTS review_awards_window VARCHAR(128)")
+        conn.execute(CreateIndex(review_source_index, if_not_exists=True))
 
 
 def _migrate_word_topics() -> None:

@@ -2,7 +2,9 @@
 
 from asyncio import wait_for
 from json import JSONDecodeError
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -38,6 +40,37 @@ def _word_view(entry: WordEntry | Word, learning_aware: bool) -> Word:
     return word
 
 
+def _snapshot(db: Session, entry: WordEntry | None) -> Word | None:
+    # Keep only plain data across provider calls, and release the connection.
+    try:
+        return Word.model_validate(entry) if entry is not None else None
+    finally:
+        db.rollback()
+
+
+def _saved_word(db: Session, owner: str, word_id: int, created_at: str | None) -> Word | None:
+    if not owner:
+        raise HTTPException(400, "A device identifier or login is required")
+    entry = repo.get_word(db, owner, word_id, created_at=created_at)
+    if entry is not None and created_at is None:
+        try:
+            repo.require_word_identity(db, entry, created_at)
+        except repo.WordChanged as exc:
+            raise _word_changed(str(exc)) from exc
+    return _snapshot(db, entry)
+
+
+def _revalidate_account(db: Session, owner: str, request: Request) -> None:
+    if owner.startswith("u:"):
+        user = authenticated_user(db, request.headers.get("authorization"), lock_progress=True)
+        if owner != f"u:{user.id}":
+            raise HTTPException(401, "未登录或登录已过期")
+
+
+def _word_changed(message: str) -> HTTPException:
+    return HTTPException(409, detail={"code": "word_changed", "message": message})
+
+
 @router.post("/words", response_model=Word, status_code=201)
 async def add_word(
     payload: WordCreate,
@@ -50,8 +83,12 @@ async def add_word(
 ) -> Word:
     text = payload.text.strip()
     claim_aware = request.headers.get("X-Claim-Protocol") == "1" and not client_id.startswith("u:")
+
+    def lookup() -> Word | None:
+        return _snapshot(db, repo.find_by_text(db, client_id, text))
+
     # Idempotent: collecting the same text twice returns the existing entry.
-    existing = repo.find_by_text(db, client_id, text)
+    existing = await run_in_threadpool(lookup)
     if existing is not None and not claim_aware:
         return _word_view(existing, learning_aware)
 
@@ -64,18 +101,21 @@ async def add_word(
         m, e = await repo.define_word(text, client)
         meaning = meaning or m
         example = example or e
-    if client_id.startswith("u:"):
-        authenticated_user(db, request.headers.get("authorization"), lock_progress=True)
-    try:
+
+    def save() -> Word:
+        _revalidate_account(db, client_id, request)
         entry = repo.create_word(
             db, client_id, text, payload.scenario_id, meaning, example, payload.kind, timezone,
             claim_aware=claim_aware, topic=payload.topic, source=payload.source, require_topic=payload.require_topic,
         )
+        return _word_view(entry, learning_aware)
+
+    try:
+        return await run_in_threadpool(save)
     except GuestAlreadyClaimed as exc:
         raise HTTPException(status_code=409, detail="guest_data_claimed") from exc
     except repo.WordTopicChanged as exc:
         raise HTTPException(status_code=409, detail={"code": "word_topic_changed", "message": str(exc)}) from exc
-    return _word_view(entry, learning_aware)
 
 
 @router.get("/words", response_model=list[Word])
@@ -113,7 +153,8 @@ def rate_retest(retest_id: str, position: int, body: RetestRating, db: Session =
                 owner: str = Depends(get_client_id), timezone: str = Depends(get_timezone)) -> RetestRound:
     try:
         return word_retest.rate(db, owner, retest_id, position, body.rating, timezone,
-                               followup=body.followup, spaced=body.spaced, learning_snapshot=body.learning_snapshot)
+                               followup=body.followup, spaced=body.spaced, learning_snapshot=body.learning_snapshot,
+                               recall=body.recall)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except word_retest.RetestWordChanged as exc:
@@ -162,72 +203,80 @@ async def define_saved_word(word_id: int, payload: WordTranslationPromptRequest,
                             db: Session = Depends(get_db), owner: str = Depends(get_optional_client_id),
                             client: DeepSeekClient = Depends(get_client),
                             learning_aware: bool = Depends(_word_learning_view)) -> Word:
-    if not owner:
-        raise HTTPException(status_code=400, detail="A device identifier or login is required")
-    entry = repo.get_word(db, owner, word_id, created_at=payload.created_at)
+    entry = await run_in_threadpool(_saved_word, db, owner, word_id, payload.created_at)
     if entry is None:
         raise HTTPException(status_code=404, detail="Word not found")
     missing_meaning, missing_example = not entry.meaning, not entry.example
     if not missing_meaning and not missing_example:
         return _word_view(entry, learning_aware)
-    text = entry.text
-    db.rollback()
     try:
-        meaning, example = await wait_for(repo.define_word(text, client), timeout=12)
+        meaning, example = await wait_for(repo.define_word(entry.text, client), timeout=12)
     except TimeoutError:
         meaning, example = "", ""
     meaning = meaning if missing_meaning else ""
     example = example if missing_example else ""
     if not meaning and not example:
         raise HTTPException(status_code=503, detail="暂时无法补全释义和例句。")
-    if owner.startswith("u:"):
-        authenticated_user(db, request.headers.get("authorization"), lock_progress=True)
+
+    def save() -> Word:
+        _revalidate_account(db, owner, request)
+        saved = repo.save_definition(db, owner, entry, meaning, example)
+        return _word_view(saved, learning_aware)
+
     try:
-        entry = repo.save_definition(db, owner, word_id, payload.created_at, meaning, example)
+        return await run_in_threadpool(save)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
-    return _word_view(entry, learning_aware)
 
 
 @router.post("/words/{word_id}/translation", response_model=WordTranslationGrade)
-async def check_translation(word_id: int, payload: WordTranslation, response: Response,
+async def check_translation(word_id: int, payload: WordTranslation, request: Request, response: Response,
                             db: Session = Depends(get_db), owner: str = Depends(get_optional_client_id),
                             client: DeepSeekClient = Depends(get_client)) -> WordTranslationGrade:
     response.headers["Cache-Control"] = "private, no-store"
-    if not owner:
-        raise HTTPException(400, "A device identifier or login is required")
-    word = repo.get_word(db, owner, word_id, created_at=payload.created_at)
+    word = await run_in_threadpool(_saved_word, db, owner, word_id, payload.created_at)
     if word is None:
         raise HTTPException(404, "Word not found")
-    meaning, reference, answer = (word.review_translation or word.meaning).strip(), word.text, payload.answer.strip()
-    created_at = word.created_at.isoformat()
-    db.rollback()  # Release the read transaction before waiting on DeepSeek.
+    meaning = (word.review_translation or word.meaning).strip()[:1200].rstrip()
+    answer = payload.answer.strip()
+    if payload.expected_prompt is not None and payload.expected_prompt.strip() != meaning:
+        raise _word_changed("题面已更新，请重新打开这条收藏。")
     if not meaning or not answer:
         raise HTTPException(422, "缺少中文题面或英文作答。")
     try:
-        grade = await repo.grade_translation(meaning[:1200], reference, answer, client)
+        grade = await repo.grade_translation(meaning, word.text, answer, client)
     except (DeepSeekError, ValidationError, JSONDecodeError) as exc:
         raise HTTPException(503, "暂时无法检查答案，请稍后重试。") from exc
-    if repo.get_word(db, owner, word_id, created_at=created_at) is None:
-        raise HTTPException(404, "Word not found")
+
+    def validate() -> None:
+        _revalidate_account(db, owner, request)
+        repo.validate_translation_grade(db, owner, word)
+
+    try:
+        await run_in_threadpool(validate)
+    except repo.WordChanged as exc:
+        raise _word_changed(str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(404, "Word not found") from exc
     return grade
 
 
 @router.post("/words/{word_id}/translation-prompt", response_model=WordTranslationPrompt)
-async def prepare_translation(word_id: int, payload: WordTranslationPromptRequest, response: Response,
+async def prepare_translation(word_id: int, payload: WordTranslationPromptRequest, request: Request, response: Response,
                               db: Session = Depends(get_db), owner: str = Depends(get_optional_client_id),
                               client: DeepSeekClient = Depends(get_client)) -> WordTranslationPrompt:
     response.headers["Cache-Control"] = "private, no-store"
-    if not owner:
-        raise HTTPException(400, "A device identifier or login is required")
-    word = repo.get_word(db, owner, word_id, created_at=payload.created_at)
+    word = await run_in_threadpool(_saved_word, db, owner, word_id, payload.created_at)
     if word is None or word.review_translation is not None:
         return WordTranslationPrompt(translation=word.review_translation if word is not None else None)
-    reference, saved_meaning = word.text, word.meaning
-    db.rollback()  # Release the read transaction before both provider calls.
-    translation = await repo.prepare_review_translation(reference, saved_meaning, client)
+    translation = await repo.prepare_review_translation(word.text, word.meaning, client)
+
+    def save(candidate: str) -> str | None:
+        _revalidate_account(db, owner, request)
+        return repo.save_review_translation(db, owner, word, candidate)
+
     if translation is not None:
-        translation = repo.save_review_translation(db, owner, word_id, payload.created_at, reference, translation)
+        translation = await run_in_threadpool(save, translation)
     return WordTranslationPrompt(translation=translation)
 
 
@@ -244,10 +293,10 @@ def review_word(
         entry = repo.review_word_by_id(
             db, client_id, word_id, payload.remembered, timezone,
             payload.client_request_id, uncertain=payload.uncertain, created_at=payload.created_at,
-            activity=payload.activity,
+            activity=payload.activity, recall=payload.recall,
         )
     except repo.WordChanged as exc:
-        raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
+        raise _word_changed(str(exc)) from exc
     except RequestConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -263,13 +312,10 @@ def update_word(
     client_id: str = Depends(get_client_id),
     learning_aware: bool = Depends(_word_learning_view),
 ) -> Word:
-    entry = repo.get_word(db, client_id, word_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="Word not found")
     try:
-        entry = repo.update_word(db, entry, payload.model_dump(exclude_unset=True))
+        entry = repo.update_word_by_id(db, client_id, word_id, payload.model_dump(exclude_unset=True))
     except repo.WordChanged as exc:
-        raise HTTPException(status_code=409, detail={"code": "word_changed", "message": str(exc)}) from exc
+        raise _word_changed(str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc
     return _word_view(entry, learning_aware)
@@ -277,12 +323,12 @@ def update_word(
 
 @router.delete("/words/{word_id}", status_code=204)
 def remove_word(
-    word_id: int, db: Session = Depends(get_db), client_id: str = Depends(get_client_id)
+    word_id: int, created_at: str | None = Query(default=None, min_length=1, max_length=40),
+    db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
 ) -> None:
-    entry = repo.get_word(db, client_id, word_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="Word not found")
     try:
-        repo.delete_word(db, entry)
+        repo.delete_word_by_id(db, client_id, word_id, created_at)
+    except repo.WordChanged as exc:
+        raise _word_changed(str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Word not found") from exc

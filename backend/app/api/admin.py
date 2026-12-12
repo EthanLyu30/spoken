@@ -54,6 +54,8 @@ def _overview(request, options, db, include_experience=False,
               experience_server_release=None, experience_browser_release=None):
     from app.services.monitoring import visitor_summary, state_time
     data = overview(db, **options)
+    if options["source"] == "server":
+        data["loop_lag_max_ms"] = max(tuple(getattr(request.app.state, "loop_lag", ())), default=None)
     data["server_release"] = current_release()
     data["traffic_filter"] = True
     data["delivery_filter"] = True

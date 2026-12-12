@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from sqlalchemy import case, delete, desc, select
+from datetime import datetime, timezone
+
+from sqlalchemy import DateTime, case, delete, desc, func, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 import json
 
@@ -18,6 +20,29 @@ XP_PER_LEVEL = 250
 PRACTICE_KEEP = 1000
 # How many recent sessions feed the cross-session ability analysis.
 INSIGHTS_RECENT = 8
+
+
+def _sqlite_history_timestamp(value: str | None) -> str | None:
+    # Fast path for SQLAlchemy's UTC format. SQLite's date functions round to
+    # milliseconds, losing the ordering of records only a microsecond apart.
+    if value is None or (len(value) == 26 and value[10] == " " and value[19] == "." and value[20:].isdigit()):
+        return value
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return stamp.isoformat(sep=" ", timespec="microseconds")
+
+
+def history_timestamp(db: Session, column):
+    """Compare legacy SQLite ISO strings as UTC instants without rewriting stored identities."""
+    if db.get_bind().dialect.name != "sqlite":
+        return column
+    connection = db.connection()
+    if not connection.info.get("spoken_history_timestamp_registered"):
+        connection.connection.dbapi_connection.create_function(
+            "spoken_history_timestamp", 1, _sqlite_history_timestamp, deterministic=True)
+        connection.info["spoken_history_timestamp_registered"] = True
+    return func.spoken_history_timestamp(column, type_=DateTime)
 
 
 def create_record(db: Session, client_id: str, payload: PracticeCreate,
@@ -68,7 +93,7 @@ def _prune_records(db: Session, client_id: str, keep: int) -> None:
         db.scalars(
             select(PracticeRecord.id)
             .where(PracticeRecord.client_id == client_id)
-            .order_by(desc(PracticeRecord.created_at))
+            .order_by(desc(history_timestamp(db, PracticeRecord.created_at)), desc(PracticeRecord.id))
             .offset(keep)
         )
     )
@@ -78,7 +103,8 @@ def _prune_records(db: Session, client_id: str, keep: int) -> None:
 
 
 def list_records(
-    db: Session, client_id: str, kind: str | None = None, limit: int = 100
+    db: Session, client_id: str, kind: str | None = None, limit: int = 100,
+    *, before: tuple[datetime, int] | None = None,
 ) -> list[PracticeRecordOut]:
     # Only interview metadata needs its stored rubric body to infer score_max.
     # Keep parsing in the existing model property, including malformed legacy JSON.
@@ -88,7 +114,10 @@ def list_records(
                        else_="").label("detail")).where(PracticeRecord.client_id == client_id)
     if kind:
         stmt = stmt.where(PracticeRecord.kind == kind)
-    stmt = stmt.order_by(desc(PracticeRecord.created_at)).limit(limit)
+    created = history_timestamp(db, PracticeRecord.created_at)
+    if before is not None:
+        stmt = stmt.where(tuple_(created, PracticeRecord.id) < before)
+    stmt = stmt.order_by(desc(created), desc(PracticeRecord.id)).limit(limit)
     return [PracticeRecordOut.model_validate(PracticeRecord(**row._mapping)) for row in db.execute(stmt)]
 
 
@@ -115,7 +144,7 @@ def compute_insights(db: Session, client_id: str, recent: int = INSIGHTS_RECENT)
             select(PracticeSession)
             .options(selectinload(PracticeSession.scores))
             .where(PracticeSession.client_id == client_id)
-            .order_by(desc(PracticeSession.created_at))
+            .order_by(desc(history_timestamp(db, PracticeSession.created_at)), desc(PracticeSession.id))
             .limit(recent)
         )
     )

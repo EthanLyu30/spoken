@@ -53,7 +53,7 @@ async def chat(
     if redirect is not None:
         return ChatResponse(scenario_id=scenario.id, reply=redirect)
 
-    messages = build_messages(scenario, req.messages)
+    messages = build_messages(scenario, req.messages, req.practice_expression)
     try:
         reply = await client.chat(messages, temperature=0.85)
     except DeepSeekError as exc:
@@ -73,7 +73,7 @@ async def chat_stream(
     """
     scenario = _resolve_scenario(req)
     redirect = dialogue_redirect(req.messages)
-    messages = build_messages(scenario, req.messages)
+    messages = build_messages(scenario, req.messages, req.practice_expression)
     events = "text/event-stream" in request.headers.get("accept", "")
 
     def frame(event: str, data: dict) -> bytes:

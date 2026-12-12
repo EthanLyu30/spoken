@@ -12,7 +12,7 @@ from itertools import islice
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Date, and_, case, cast, delete, func, inspect, literal, select, update
+from sqlalchemy import Date, and_, case, cast, delete, func, inspect, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
@@ -301,6 +301,36 @@ def stats_and_awards(db: Session, client_id: str, timezone_value: str | None = N
                           badges | newly_earned)
 
 
+def award_word_review(db: Session, event: LearningEvent, timezone_value: str | None) -> None:
+    """Check only new evidence under the caller's owner lock.
+
+    A review adds a local activity day and a distinct reviewed expression. It
+    cannot change XP or speaking achievements. Keep the full calculation for
+    the first review in a day/zone and whenever a new expression might earn a
+    badge. The checkpoint commits or rolls back with the event and its awards.
+    """
+    owner = event.client_id
+    zone = timezone_name(timezone_value)
+    window = f"{_local_date(event.occurred_at, ZoneInfo(zone))}:{zone}"
+    earned = select(EarnedBadge.badge_key).where(
+        EarnedBadge.client_id == owner, EarnedBadge.badge_key == "reviewed_words_10",
+    ).exists()
+    # Recycled IDs can name a different expression. Restrict by source for an
+    # indexed lookup and check the exact text before treating it as a repeat.
+    repeated = select(LearningEvent.event_key).where(
+        LearningEvent.client_id == owner, LearningEvent.event_type == "word_reviewed",
+        LearningEvent.source_id == event.source_id, LearningEvent.word_text == event.word_text,
+        LearningEvent.event_key != event.event_key,
+    ).exists()
+    previous, covered = db.execute(select(ProgressOwner.review_awards_window, or_(earned, repeated))
+                                   .where(ProgressOwner.client_id == owner)).one()
+    if previous == window and covered:
+        return
+    stats_and_awards(db, owner, zone)
+    if previous != window:
+        db.execute(update(ProgressOwner).where(ProgressOwner.client_id == owner).values(review_awards_window=window))
+
+
 def read_stats(db: Session, client_id: str, timezone_value: str | None = None) -> dict:
     """Read-only fast path; award only when a badge threshold was crossed.
 
@@ -402,6 +432,9 @@ def claim_progress(db: Session, device_id: str, owner_id: str) -> None:
     When both owners have the same client session key, the account's receipt is
     canonical. Discard the redundant guest source and event before owner rewrite.
     """
+    # A merged history can prove a streak in a zone different from the claim's.
+    db.execute(update(ProgressOwner).where(ProgressOwner.client_id.in_((device_id, owner_id)))
+               .values(review_awards_window=None))
     account_keys = set(db.scalars(select(LearningEvent.client_session_id).where(
         LearningEvent.client_id == owner_id, LearningEvent.client_session_id.is_not(None))))
     duplicates = list(db.scalars(select(LearningEvent).where(

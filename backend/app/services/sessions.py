@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, case, desc, select, update
+from sqlalchemy import and_, case, desc, func, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, load_only, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, load_only, selectinload
 
 from app.data.scenarios import SCENARIOS
 from app.models.progress import DELETED_SESSION_EVENT, LearningEvent
@@ -21,7 +21,7 @@ from app.services.corrections import (
 from app.services.history_deletion import HistoryRecordChanged, matches_created_at
 from app.services.request_receipts import DeletedPracticeRecord
 
-# Keep storage bounded: only retain the most recent N sessions.
+# Preserve the newest N sessions plus those with user-selected practice material.
 SESSION_KEEP = 200
 
 
@@ -144,33 +144,50 @@ def create_session(db: Session, client_id: str, payload: SaveSessionRequest,
 
 
 def prune_sessions(db: Session, client_id: str, keep: int = SESSION_KEEP) -> None:
-    """Delete this client's sessions older than its most recent ``keep`` (cascades)."""
+    """Prune older, unmarked sessions while retaining marked turns and their context."""
     progress.lock_owner(db, client_id)
     _prune_sessions(db, client_id, keep)
     db.commit()
 
 
 def _prune_sessions(db: Session, client_id: str, keep: int) -> None:
-    stale = list(
-        db.scalars(
-            select(PracticeSession)
-            .options(load_only(PracticeSession.id))
-            .where(PracticeSession.client_id == client_id)
-            .order_by(desc(PracticeSession.created_at))
-            .offset(keep)
-        )
-    )
-    for session in stale:
-        db.delete(session)
+    # Apply the retention window before checking marks. Only fetch IDs to
+    # delete, so retained transcripts and correction JSON never cross the wire.
+    older = (select(PracticeSession.id, PracticeSession.corrections)
+             .where(PracticeSession.client_id == client_id)
+             .order_by(desc(practice.history_timestamp(db, PracticeSession.created_at)), desc(PracticeSession.id))
+             .offset(keep).subquery())
+    fixes = older.c.corrections
+    if db.get_bind().dialect.name == "postgresql":
+        array = case((func.json_typeof(fixes) == "array", fixes))
+        entries = func.json_array_elements(array).table_valued("value")
+        flag = entries.c.value.op("->>")("marked")
+    else:
+        array = case((func.json_type(fixes) == "array", fixes))
+        entries = func.json_each(array).table_valued("type", "value")
+        # SQLite unquotes JSON strings, so only apply json_extract to objects.
+        flag = func.json_extract(case((entries.c.type == "object", entries.c.value)), "$.marked")
+    # Include the legacy truthy representations accepted by Correction.marked.
+    truthy = ("1", "1.0", "true", "t", "yes", "y", "on")
+    marked = select(1).select_from(entries).where(func.lower(flag).in_(truthy)).exists()
+    row = aliased(PracticeSession, older)
+    for session in db.scalars(select(row).options(load_only(row.id)).where(~marked)):
+        db.delete(session)  # Keep the ORM cascades for turns and scores.
 
 
-def list_sessions(db: Session, client_id: str, limit: int = 50) -> list[PracticeSession]:
+def list_sessions(db: Session, client_id: str, limit: int = 50, *,
+                  before: tuple[datetime, int] | None = None) -> list[PracticeSession]:
+    created = practice.history_timestamp(db, PracticeSession.created_at)
     stmt = (
         select(PracticeSession)
         .where(PracticeSession.client_id == client_id)
-        .order_by(desc(PracticeSession.created_at))
+        .options(load_only(PracticeSession.id, PracticeSession.scenario_id, PracticeSession.overall,
+                           PracticeSession.scored, PracticeSession.created_at))
+        .order_by(desc(created), desc(PracticeSession.id))
         .limit(limit)
     )
+    if before is not None:
+        stmt = stmt.where(tuple_(created, PracticeSession.id) < before)
     return list(db.scalars(stmt))
 
 
@@ -195,7 +212,7 @@ def get_session_detail(db: Session, client_id: str, session_id: int,
                 created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
             except OverflowError:
                 return None  # The provided offset takes this time outside the database timestamp range.
-        statement = statement.where(PracticeSession.created_at == created_at)
+        statement = statement.where(practice.history_timestamp(db, PracticeSession.created_at) == created_at)
     return db.scalars(statement).unique().one_or_none()
 
 
@@ -239,12 +256,13 @@ def select_correction(db: Session, client_id: str, session_id: int,
 
 def progress_sessions(db: Session, client_id: str) -> dict:
     """Read history and recent skill scores in one snapshot without loading turns."""
+    created = practice.history_timestamp(db, PracticeSession.created_at)
     history = (select(PracticeSession.id, PracticeSession.scenario_id,
                       case((PracticeSession.scored, PracticeSession.overall)).label("overall"),
                       PracticeSession.created_at, PracticeSession.corrections)
         .where(PracticeSession.client_id == client_id)
-        .order_by(desc(PracticeSession.created_at), desc(PracticeSession.id)).limit(50).cte("recent_sessions"))
-    newest_first = (history.c.created_at.desc(), history.c.id.desc())
+        .order_by(desc(created), desc(PracticeSession.id)).limit(50).cte("recent_sessions"))
+    newest_first = (practice.history_timestamp(db, history.c.created_at).desc(), history.c.id.desc())
     recent_ids = (select(history.c.id).where(history.c.overall.is_not(None))
         .order_by(*newest_first).limit(practice.INSIGHTS_RECENT))
     rows = db.execute(select(history, SkillScore.session_id, SkillScore.key, SkillScore.label_en,

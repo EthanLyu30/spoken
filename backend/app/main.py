@@ -5,6 +5,7 @@ Run locally with:
 """
 
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections import deque
 import asyncio
 import logging
 
@@ -14,7 +15,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.middleware import SelectiveGZipMiddleware
 from app.core.ratelimit import bucket_for, limiter, limit_for
-from app.core.observability import TelemetryMiddleware
+from app.core.observability import TelemetryMiddleware, record_rate_limit
 from app.services.telemetry import TelemetrySink, RetentionWorker, configured_bootstrap_admin
 from app.services.feedback_notifications import recover_notifications
 from app.services.deepseek import DeepSeekClient, create_http_client
@@ -84,6 +85,14 @@ async def _warm_daily_scene(application) -> None:
         )
 
 
+async def _sample_loop_lag(samples: deque[float]) -> None:
+    loop = asyncio.get_running_loop()
+    while True:
+        start = loop.time()
+        await asyncio.sleep(1)
+        samples.append(max(0, (loop.time() - start - 1) * 1000))
+
+
 async def _stop_warmer(task: asyncio.Task) -> None:
     task.cancel()
     with suppress(asyncio.CancelledError):
@@ -98,8 +107,11 @@ async def lifespan(application):
             await asyncio.to_thread(configured_bootstrap_admin)
             sink = TelemetrySink() if get_settings().telemetry_enabled else None
             application.state.telemetry_sink = sink
+            application.state.loop_lag = deque(maxlen=60)
             if sink:
                 resources.push_async_callback(sink.close)
+                sampler = asyncio.create_task(_sample_loop_lag(application.state.loop_lag))
+                resources.push_async_callback(_stop_warmer, sampler)
             retention = RetentionWorker()
             application.state.telemetry_retention = retention
             resources.push_async_callback(retention.close)
@@ -166,10 +178,14 @@ async def protect_costly_endpoints(request: Request, call_next):
             if not limiter.allow(key, limit=limit, window_seconds=window):
                 origin = request.headers.get("origin")
                 headers = {"Retry-After": str(window)}
+                trace_id = record_rate_limit(request)
+                if trace_id:
+                    headers["X-Trace-Id"] = trace_id
                 if origin in settings.cors_origin_list:
                     headers.update({
                         "Access-Control-Allow-Origin": origin,
                         "Access-Control-Allow-Credentials": "true",
+                        "Access-Control-Expose-Headers": "Retry-After, X-Trace-Id",
                         "Vary": "Origin",
                     })
                 return JSONResponse(

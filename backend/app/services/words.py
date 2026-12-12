@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import timedelta, timezone as dt_timezone
 from typing import Literal
 from unicodedata import normalize
 
@@ -17,9 +17,10 @@ from app.data.scenarios import get_scenario
 from app.models.progress import GuestClaim, LearningEvent
 from app.models.word import WordEntry, WordTopic
 from app.services.deepseek import DeepSeekClient, DeepSeekError
+from app.services.practice import history_timestamp
 from app.services import progress, request_receipts
 from app.services.users import GuestAlreadyClaimed
-from app.schemas.word import Word, WordReviewActivity, WordSource, WordTranslationGrade, WordTranslationPrompt
+from app.schemas.word import Word, WordRecall, WordReviewActivity, WordSource, WordTranslationGrade, WordTranslationPrompt
 
 # Leitner intervals (days) by box level.
 SRS_INTERVALS_DAYS = [0, 1, 2, 4, 8, 16, 30]
@@ -294,12 +295,18 @@ def remove_topic(db: Session, owner: str, source: str, target: str | None) -> li
     return result
 
 
-def save_definition(db: Session, owner: str, word_id: int, created_at: str,
-                    meaning: str, example: str) -> WordEntry:
-    entry = _lock_owner_word(db, owner, word_id)
-    if entry.created_at.isoformat() != created_at:
+def _set_meaning(entry: WordEntry, meaning: str) -> None:
+    if meaning != entry.meaning:
+        entry.meaning = meaning
+        entry.review_translation = None
+
+
+def save_definition(db: Session, owner: str, saved: Word, meaning: str, example: str) -> WordEntry:
+    entry = _lock_owner_word(db, owner, saved.id)
+    if entry.created_at != saved.created_at or entry.text != saved.text:
+        db.rollback()
         raise ValueError("Word was replaced while its definition was being prepared")
-    entry.meaning = entry.meaning or meaning
+    _set_meaning(entry, entry.meaning or meaning)
     entry.example = entry.example or example
     db.commit()
     return entry
@@ -314,13 +321,12 @@ def get_word(db: Session, client_id: str, word_id: int, *, created_at: str | Non
     return word
 
 
-def save_review_translation(db: Session, owner: str, word_id: int, created_at: str,
-                            reference: str, translation: str) -> str | None:
+def save_review_translation(db: Session, owner: str, saved: Word, translation: str) -> str | None:
     try:
-        word = _lock_owner_word(db, owner, word_id)
+        word = _lock_owner_word(db, owner, saved.id)
     except ValueError:
         return None
-    if word.created_at.isoformat() != created_at or word.text != reference:
+    if word.created_at != saved.created_at or word.text != saved.text or word.meaning != saved.meaning:
         db.rollback()
         return None
     # Concurrent preparations must return the same prompt, so retain the first.
@@ -330,19 +336,33 @@ def save_review_translation(db: Session, owner: str, word_id: int, created_at: s
     return word.review_translation
 
 
+def validate_translation_grade(db: Session, owner: str, exercise: Word) -> None:
+    """A verdict is valid only for the exercise sent to the provider."""
+    current = _lock_owner_word(db, owner, exercise.id)
+    try:
+        if current.created_at != exercise.created_at:
+            raise ValueError("Word was replaced while the answer was being graded")
+        if (current.text != exercise.text or current.meaning != exercise.meaning
+                or (current.review_translation or current.meaning) != (exercise.review_translation or exercise.meaning)):
+            raise WordChanged("题面已更新，请重新打开这条收藏。")
+    finally:
+        db.rollback()
+
+
 def list_due(db: Session, client_id: str, kind: str | None = None) -> list[WordEntry]:
     """Previously rated expressions whose review is due, soonest first."""
-    now = datetime.utcnow()
+    now = progress.utcnow()
+    due = history_timestamp(db, WordEntry.due_at)
     stmt = select(WordEntry).where(
         WordEntry.client_id == client_id,
-        or_(WordEntry.due_at.is_(None), WordEntry.due_at <= now),
+        or_(WordEntry.due_at.is_(None), due <= now),
         WordEntry.mastered.is_(False),
         WordEntry.learning_pending.is_(False),
         or_(WordEntry.last_reviewed.is_not(None), WordEntry.familiarity.is_not(None), WordEntry.box > 0),
     )
     if kind:
         stmt = stmt.where(WordEntry.kind == kind)
-    return list(db.scalars(stmt.order_by(asc(WordEntry.due_at).nulls_first(), WordEntry.id)))
+    return list(db.scalars(stmt.order_by(asc(due).nulls_first(), WordEntry.id)))
 
 
 class WordChanged(ValueError):
@@ -371,16 +391,28 @@ def review_word(db: Session, entry: WordEntry, remembered: bool,
 def review_word_by_id(db: Session, client_id: str, word_id: int, remembered: bool,
                       timezone: str | None = None,
                       client_request_id: str | None = None, *, uncertain: bool = False,
-                      created_at: str | None = None, activity: ReviewActivity | None = None) -> WordEntry | Word:
+                      created_at: str | None = None, activity: ReviewActivity | None = None,
+                      recall: WordRecall | None = None) -> WordEntry | Word:
     """Lock and review in one owner-scoped read instead of pre-reading the row."""
+    entry = _lock_expected_word(db, client_id, word_id, created_at)
+    return apply_locked_review(db, entry, remembered, timezone, client_request_id,
+                               uncertain=uncertain, activity=activity, recall=recall)
+
+
+def _lock_expected_word(db: Session, client_id: str, word_id: int, created_at: str | None) -> WordEntry:
     entry = _lock_owner_word(db, client_id, word_id)
+    require_word_identity(db, entry, created_at)
+    return entry
+
+
+def require_word_identity(db: Session, entry: WordEntry, created_at: str | None) -> None:
     if created_at is not None:
         matches = created_at == entry.created_at.isoformat()
     else:
         # Legacy requests can still address a row with no known recycled id.
         # Collection events survive deletion, including same-text re-collections.
         prior_collection = db.scalar(select(LearningEvent.event_key).where(
-            LearningEvent.client_id == client_id, LearningEvent.source_id == word_id,
+            LearningEvent.client_id == entry.client_id, LearningEvent.source_id == entry.id,
             LearningEvent.event_type == "word_collected",
             or_(LearningEvent.occurred_at.is_distinct_from(entry.created_at),
                 LearningEvent.word_text.is_distinct_from(entry.text)),
@@ -389,14 +421,12 @@ def review_word_by_id(db: Session, client_id: str, word_id: int, remembered: boo
     if not matches:
         db.rollback()
         raise WordChanged("这条收藏已更新，请返回列表重新打开。")
-    return apply_locked_review(db, entry, remembered, timezone, client_request_id,
-                               uncertain=uncertain, activity=activity)
 
 
 def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
                         timezone: str | None = None, client_request_id: str | None = None, *,
                         uncertain: bool = False, activity: ReviewActivity | None = None,
-                        commit: bool = True) -> WordEntry | Word:
+                        recall: WordRecall | None = None, commit: bool = True) -> WordEntry | Word:
     # A deleted word's numeric ID can be recycled by SQLite. Bind the key to
     # this incarnation so an old review cannot replay onto a replacement.
     identity = {"word_id": entry.id, "remembered": remembered,
@@ -406,9 +436,14 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
     legacy_fingerprint = None
     if activity is not None:
         # Older servers ignored the public activity field during a rolling deploy.
-        if client_request_id is not None and activity not in ("retest", "learn_confirm"):
+        if client_request_id is not None and recall is None and activity not in ("retest", "learn_confirm"):
             legacy_fingerprint = request_receipts.payload_hash(identity)
         identity["activity"] = activity
+    if recall is not None:
+        # A previous server may already have applied this rating without recall.
+        if client_request_id is not None:
+            legacy_fingerprint = request_receipts.payload_hash(identity)
+        identity["recall"] = recall
     fingerprint = request_receipts.payload_hash(identity)
     try:
         previous = request_receipts.find(db, entry.client_id, "word_review", client_request_id, fingerprint,
@@ -429,7 +464,7 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
         db.rollback()
         raise WordChanged("这条收藏已进入复习，请返回列表重新打开。")
 
-    now = datetime.utcnow()
+    now = progress.utcnow()
     familiarity = "uncertain" if uncertain else "familiar" if remembered else "forgot"
     if activity == "learn_confirm":
         entry.last_reviewed = now
@@ -441,7 +476,11 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
             entry.box = 1
             entry.due_at = now + timedelta(days=SRS_INTERVALS_DAYS[1])
     elif not entry.learning_pending:
-        future_due = entry.due_at if activity is not None and entry.due_at is not None and entry.due_at > now else None
+        due = entry.due_at if activity is not None else None
+        if due is not None and due.tzinfo is not None:
+            # Legacy SQLite rows may include an explicit offset.
+            due = due.astimezone(dt_timezone.utc).replace(tzinfo=None)
+        future_due = due if due is not None and due > now else None
         if uncertain:
             box = max(0, box - 1)
             due_at = now + timedelta(hours=12)
@@ -466,10 +505,10 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
     try:
         db.flush()
         event = progress.record_event(db, entry.client_id, "word_reviewed", source_id=entry.id,
-                              occurred_at=now, word_text=entry.text.strip())
+                                      occurred_at=now, word_text=entry.text.strip(), kind=recall)
         request_receipts.remember(db, entry.client_id, "word_review", client_request_id,
             fingerprint, event, {})
-        progress.stats_and_awards(db, entry.client_id, timezone)
+        progress.award_word_review(db, event, timezone)
         if commit:
             db.commit()
     except Exception:
@@ -479,7 +518,11 @@ def apply_locked_review(db: Session, entry: WordEntry, remembered: bool,
 
 
 def delete_word(db: Session, entry: WordEntry) -> None:
-    _lock_entry(db, entry)
+    delete_word_by_id(db, entry.client_id, entry.id, entry.created_at.isoformat())
+
+
+def delete_word_by_id(db: Session, owner: str, word_id: int, created_at: str | None) -> None:
+    entry = _lock_expected_word(db, owner, word_id, created_at)
     db.delete(entry)
     db.commit()
 
@@ -495,25 +538,22 @@ def _lock_owner_word(db: Session, owner: str, word_id: int) -> WordEntry:
     return current
 
 
-def _lock_entry(db: Session, entry: WordEntry) -> None:
-    _lock_owner_word(db, entry.client_id, entry.id)
-
-
 def set_mastered(db: Session, entry: WordEntry, mastered: bool) -> WordEntry:
     return update_word(db, entry, {"mastered": mastered})
 
 
 def update_word(db: Session, entry: WordEntry, changes: dict) -> WordEntry:
-    _lock_entry(db, entry)
-    expected_created_at = changes.get("created_at")
-    if expected_created_at is not None and entry.created_at.isoformat() != expected_created_at:
-        raise WordChanged("这条收藏已更新，请重新打开。")
+    return update_word_by_id(db, entry.client_id, entry.id, {"created_at": entry.created_at.isoformat(), **changes})
+
+
+def update_word_by_id(db: Session, owner: str, word_id: int, changes: dict) -> WordEntry:
+    entry = _lock_expected_word(db, owner, word_id, changes.get("created_at"))
     if changes.get("mastered") is not None:
         entry.mastered = changes["mastered"]
     if "topic" in changes:
         entry.topic = (changes["topic"] or "").strip() or None
     if "meaning" in changes:
-        entry.meaning = (changes["meaning"] or "").strip()
+        _set_meaning(entry, (changes["meaning"] or "").strip())
     if "example" in changes:
         entry.example = (changes["example"] or "").strip()
     db.commit()

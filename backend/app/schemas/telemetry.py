@@ -26,7 +26,9 @@ class BrowserTiming(BaseModel):
     operation: Literal["asr.transcribe", "asr.finalize", "asr.attempt", "speech.first_audio", "speech.playback", "speech.complete", "voice.first_audio", "voice.complete",
                        "chat.first_text", "chat.complete", "chat.tail", "speech.request_to_audio",
                        "speech.voice_resolution", "speech.final_text_to_audio", "speech.native_start", "speech.native_end", "speech.cloud_fetch", "speech.play_start",
-                       "pronunciation.click_to_result", "pronunciation.stop_to_result"]
+                       "pronunciation.click_to_result", "pronunciation.stop_to_result",
+                       "page.lcp", "page.inp", "page.cls", "page.load", "page.error", "mic.start"]
+    layout_shift: float | None = Field(default=None, ge=0, le=1000, strict=True)
     duration_ms: float = Field(ge=0, le=3_600_000, strict=True)
     outcome: Literal["ok", "error", "timeout", "cancelled"] = "ok"
     engine: Literal["local", "xfyun", "browser", "unknown"] = "unknown"
@@ -80,6 +82,10 @@ class BrowserTiming(BaseModel):
 
     @model_validator(mode="after")
     def operation_fields_only(self):
+        if (self.operation == "page.cls") != (self.layout_shift is not None):
+            raise ValueError("layout_shift belongs to page.cls")
+        if self.operation == "page.cls" and self.duration_ms != 0:
+            raise ValueError("layout shift has no duration")
         if (self.occurred_at_ms is not None or self.is_replay is not None) and not self.durable_asr:
             raise ValueError("delivery metadata belongs to durable ASR failures")
         supplied = self.model_fields_set - GLOBAL_DIAGNOSTIC_FIELDS

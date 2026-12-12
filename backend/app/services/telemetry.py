@@ -438,13 +438,40 @@ def _database_summary(db, scope):
             "pool_timeouts": pool_timeouts}
 
 
+def _outcomes(rows, operations):
+    attempts = [row for row in rows if row.operation in operations and row.outcome != "cancelled"]
+    return {"attempts": len(attempts), "failed": sum(row.outcome in ("error", "timeout") for row in attempts)}
+
+
+def _page_quality(db, scope, rows):
+    def p75(values):
+        ordered = sorted(values)
+        return ordered[math.ceil(len(ordered) * .75) - 1] if ordered else None
+
+    shifts = []
+    if any(row.operation == "page.cls" for row in rows):
+        for raw in db.scalars(select(TelemetryRecord.spans_json).where(*scope, TelemetryRecord.operation == "page.cls")):
+            for span in _read_spans(raw):
+                attributes = span.get("attributes") if isinstance(span, dict) else None
+                value = attributes.get("layout_shift") if isinstance(attributes, dict) else None
+                if type(value) in (float, int) and 0 <= value <= 1000:
+                    shifts.append(value)
+    return {
+        "lcp_p75_ms": p75(r.duration_ms for r in rows if r.operation == "page.lcp" and r.outcome == "ok"),
+        "inp_p75_ms": p75(r.duration_ms for r in rows if r.operation == "page.inp" and r.outcome == "ok"),
+        "cls_p75": p75(shifts),
+        "route": _outcomes(rows, {"page.load"}),
+        "mic": _outcomes(rows, {"mic.start"}),
+    }
+
+
 def overview(db, **filters):
     from app.services.model_pricing import pricing_summary
     source = filters.get("source", "server")
     scope = conditions(**filters, business_only=True)
     rows = db.execute(select(TelemetryRecord.duration_ms, TelemetryRecord.ttft_ms,
         TelemetryRecord.diagnostic_outcome.label("outcome"), TelemetryRecord.input_tokens, TelemetryRecord.output_tokens,
-        TelemetryRecord.started_at, TelemetryRecord.operation, TelemetryRecord.model).where(*scope)).all()
+        TelemetryRecord.started_at, TelemetryRecord.operation, TelemetryRecord.model, TelemetryRecord.http_status).where(*scope)).all()
     completed = [r for r in rows if r.outcome != "cancelled"]
     evaluated = [r for r in completed if r.outcome != "fallback"]
     known = [r for r in rows if r.input_tokens is not None and r.output_tokens is not None]
@@ -469,17 +496,23 @@ def overview(db, **filters):
         "errors": sum(r.outcome == "error" for r in rows), "timeouts": sum(r.outcome == "timeout" for r in rows),
         "cancelled": sum(r.outcome == "cancelled" for r in rows),
         "fallbacks": sum(r.outcome == "fallback" for r in rows),
-        "latency": percentiles(r.duration_ms for r in completed), "ttft": percentiles(r.ttft_ms for r in rows),
+        "latency": percentiles(r.duration_ms for r in completed if r.operation not in ("page.cls", "page.error")),
+        "ttft": percentiles(r.ttft_ms for r in rows),
         "ttft_known": sum(r.ttft_ms is not None for r in rows),
         "input_tokens": sum(r.input_tokens for r in known) if known else None,
         "output_tokens": sum(r.output_tokens for r in known) if known else None, "usage_known": len(known),
         "operations": sorted({r.operation for r in rows}),
         "trend": [{"time": time, "operation": op, "count": len(group),
-                   "p95": percentiles(r.duration_ms for r in group if r.outcome != "cancelled")["p95"]}
+                   "p95": percentiles(r.duration_ms for r in group if r.outcome != "cancelled"
+                                      and r.operation not in ("page.cls", "page.error"))["p95"]}
                   for (time, op), group in sorted(buckets.items())]}
     if source == "browser":
         result["asr_replays"] = _asr_replay_summary(db, **filters)
+        result["page_quality"] = _page_quality(db, scope, rows)
     else:
+        result["rate_limited"] = sum(r.http_status == 429 for r in rows)
+        result["review_writes"] = _outcomes(rows, {"POST /api/words/{word_id}/review",
+                                                   "PATCH /api/words/retest/{retest_id}/items/{position}"})
         result["database"] = _database_summary(db, scope)
         if filters.get("operation") in (None, "", FEEDBACK_POOL_OPERATION):
             background = conditions(**(filters | {"operation": FEEDBACK_POOL_OPERATION}))

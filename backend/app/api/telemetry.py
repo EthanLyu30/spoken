@@ -79,6 +79,8 @@ async def client_timing(request: Request):
         raise HTTPException(status_code=503, detail="Telemetry collector unavailable")
     if sink:
         diagnostics = event.model_dump(include=SINK_DIAGNOSTIC_FIELDS, exclude_none=True)
+        if event.layout_shift is not None:
+            diagnostics["layout_shift"] = event.layout_shift
         if event.asr_reason:
             diagnostics["asr_reason"] = event.asr_reason
         header_test_run = request.headers.get("x-test-run-id", "")

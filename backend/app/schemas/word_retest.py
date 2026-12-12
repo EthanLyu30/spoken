@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.word import Word
+from app.schemas.word import Word, WordRecall
 
 
 Rating = Literal["familiar", "uncertain", "forgot", "unavailable", "reinforced"]
@@ -21,6 +21,7 @@ class RetestLearningSnapshot(BaseModel):
 
 class RetestRating(BaseModel):
     rating: Rating
+    recall: WordRecall | None = None
     followup: bool = False
     spaced: bool = False
     learning_snapshot: RetestLearningSnapshot | None = None
@@ -45,6 +46,7 @@ class RetestRound(BaseModel):
     learning_pending_count: int = 0
     next_item: RetestItem | None = None
     confirmed_rating: Rating | None = None
+    updated_word: Word | None = None
 
 
 class RetestState(BaseModel):

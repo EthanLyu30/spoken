@@ -87,6 +87,7 @@ class WordTopicCreate(BaseModel):
 class WordTranslation(BaseModel):
     answer: str = Field(min_length=1, max_length=1200)
     created_at: str | None = Field(default=None, min_length=1, max_length=40)
+    expected_prompt: str | None = Field(default=None, min_length=1, max_length=1200)
 
 
 class WordTranslationPromptRequest(BaseModel):
@@ -103,12 +104,14 @@ class WordTranslationGrade(BaseModel):
 
 
 WordReviewActivity = Literal["learn", "learn_confirm", "due", "early"]
+WordRecall = Literal["first", "second", "guided", "missed", "skipped"]
 
 
 class WordReview(BaseModel):
     remembered: bool
     uncertain: bool = False
     activity: WordReviewActivity | None = None
+    recall: WordRecall | None = None
     client_request_id: str | None = Field(default=None, min_length=1, max_length=80)
     # Echo the canonical timestamp from the card, without dropping precision.
     created_at: str | None = Field(default=None, min_length=1, max_length=40)
