@@ -155,7 +155,8 @@ class BrowserTiming(BaseModel):
             if self.reason is not None and (
                 self.reason not in {"startup_timeout", "end_before_start", "speech_error"}
                 or self.engine != "browser" or self.playback_started is None
-                or self.voice_type not in {None, "remote", "enhanced"}
+                or (self.voice_type not in {None, "remote", "enhanced"}
+                    and not (self.voice_type == "local" and self.speech_fallback == "attempted"))
             ):
                 raise ValueError("invalid playback recovery diagnostics")
         elif self.operation == "speech.native_start":

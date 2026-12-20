@@ -733,6 +733,16 @@ def test_missing_voice_reason_is_private_and_only_allowed_on_unstarted_failures(
         assert attributes[key] == event[key]
 
 
+def test_local_voice_recovery_is_scoped_to_a_browser_fallback(client):
+    body = {"operation": "speech.complete", "duration_ms": 1700, "engine": "browser",
+            "outcome": "ok", "reason": "end_before_start", "voice_type": "local",
+            "playback_started": True, "speech_fallback": "attempted"}
+    assert client.post("/api/telemetry/client", json=body).status_code == 202
+    for change in ({"engine": "local"}, {"speech_fallback": "no_local_voice"},
+                   {"voice_type": "private voice"}, {"reason": "started"}):
+        assert client.post("/api/telemetry/client", json=body | change).status_code == 422
+
+
 def test_overview_counts_playback_once_and_keeps_recovery_diagnostics(client):
     owner = account(client, admin=True)
     url = "/api/admin/overview?include_experience=true"
