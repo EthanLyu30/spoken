@@ -61,12 +61,15 @@ def _migrate_sqlite() -> None:
             "familiarity": "ALTER TABLE words ADD COLUMN familiarity VARCHAR(16)",
             "source": "ALTER TABLE words ADD COLUMN source JSON",
             "review_translation": "ALTER TABLE words ADD COLUMN review_translation TEXT",
+            "review_mask": "ALTER TABLE words ADD COLUMN review_mask SMALLINT",
             "learning_pending": "ALTER TABLE words ADD COLUMN learning_pending BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "sessions": {"client_id": f"ALTER TABLE sessions {_CID}"},
         "practice_records": {"client_id": f"ALTER TABLE practice_records {_CID}"},
     }
     with engine.begin() as conn:
+        if not conn.connection.dbapi_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         for table, cols in additions.items():
             existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
             if not existing:
@@ -118,7 +121,9 @@ def init_db() -> None:
     _migrate_retest_reinforcement()
     _migrate_review_awards()
     from app.services.progress import backfill_progress
+    from app.services.word_index import backfill_review_masks
 
+    backfill_review_masks(engine)
     backfill_progress(engine)
 
 
@@ -156,6 +161,8 @@ def _migrate_word_topics() -> None:
             conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS source JSON")
         if "review_translation" not in words:
             conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS review_translation TEXT")
+        if "review_mask" not in words:
+            conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS review_mask SMALLINT")
         if "learning_pending" not in words:
             conn.exec_driver_sql("ALTER TABLE words ADD COLUMN IF NOT EXISTS learning_pending BOOLEAN NOT NULL DEFAULT FALSE")
         if getattr(words["text"], "length", None) == 128:

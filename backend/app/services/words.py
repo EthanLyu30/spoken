@@ -10,10 +10,10 @@ from typing import Literal
 from unicodedata import normalize
 
 from pydantic import BaseModel, StrictBool, ValidationError
-from sqlalchemy import asc, desc, or_, select
+from sqlalchemy import asc, desc, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.data.scenarios import get_scenario
+from app.services.word_index import effective_topic
 from app.models.progress import GuestClaim, LearningEvent
 from app.models.word import WordEntry, WordTopic
 from app.services.deepseek import DeepSeekClient, DeepSeekError
@@ -187,7 +187,7 @@ def create_word(
         return existing
     topic = (topic or "").strip() or None
     if require_topic and topic and topic != "未分类" and db.get(WordTopic, (client_id, topic)) is None:
-        if not any(_effective_topic(row) == topic for row in list_words(db, client_id)):
+        if not _has_entries(db, client_id, topic):
             raise WordTopicChanged("话题已经变更，请重新选择保存位置。")
     entry = WordEntry(
         client_id=client_id,
@@ -226,13 +226,9 @@ def list_words(db: Session, client_id: str) -> list[WordEntry]:
     )
 
 
-def _effective_topic(entry: WordEntry) -> str:
-    if entry.topic:
-        return entry.topic
-    scenario = get_scenario(entry.scenario_id)
-    if scenario is not None:
-        return scenario.title_zh
-    return "自定义场景" if entry.scenario_id == "custom" else "未分类"
+def _has_entries(db: Session, owner: str, topic: str) -> bool:
+    return db.scalar(select(WordEntry.id).where(
+        WordEntry.client_id == owner, effective_topic() == topic).limit(1)) is not None
 
 
 def list_topics(db: Session, owner: str) -> list[str]:
@@ -259,38 +255,44 @@ def claim_topics(db: Session, guest: str, owner: str) -> None:
             topic.client_id = owner
 
 
-def change_topic(db: Session, owner: str, source: str, target: str | None) -> list[Word]:
-    rows = [entry for entry in list_words(db, owner) if _effective_topic(entry) == source and entry.topic != target]
+def _move_entries(db: Session, owner: str, source: str, target: str | None, compact: bool):
+    match = (WordEntry.client_id == owner, effective_topic() == source, WordEntry.topic.is_distinct_from(target))
+    if compact:
+        result = db.execute(update(WordEntry).where(*match).values(topic=target)
+                            .execution_options(synchronize_session=False))
+        return {"changed": result.rowcount}
+    rows = db.scalars(select(WordEntry).where(*match).order_by(WordEntry.created_at.desc())).all()
     for entry in rows:
         entry.topic = target
+    return [Word.model_validate(entry) for entry in rows]
+
+
+def change_topic(db: Session, owner: str, source: str, target: str | None, *, compact: bool = False):
+    result = _move_entries(db, owner, source, target, compact)
     declaration = db.get(WordTopic, (owner, source))
     if declaration is not None and target and source != target:
         if target not in {"未分类", "全部收藏"}:
             _ensure_topic(db, owner, target)
         db.delete(declaration)
-    db.flush()
-    result = [Word.model_validate(entry) for entry in rows]
     db.commit()
     return result
 
 
-def remove_topic(db: Session, owner: str, source: str, target: str | None) -> list[Word]:
+def remove_topic(db: Session, owner: str, source: str, target: str | None, *, compact: bool = False):
     declaration = db.get(WordTopic, (owner, source))
-    entries = list_words(db, owner)
-    rows = [entry for entry in entries if _effective_topic(entry) == source]
-    if declaration is None and not rows:
+    populated = _has_entries(db, owner, source)
+    if declaration is None and not populated:
         db.commit()
-        return []
-    if source in {"全部收藏", "未分类"} or (declaration is None and any(entry.topic != source for entry in rows)):
+        return {"changed": 0} if compact else []
+    if source in {"全部收藏", "未分类"} or (declaration is None and db.scalar(select(WordEntry.id).where(
+            WordEntry.client_id == owner, effective_topic() == source, WordEntry.topic.is_distinct_from(source)).limit(1))):
         raise ValueError("只能移除自定义话题。")
-    if rows and (not target or target == source
-                 or target not in {"未分类", *list_topics(db, owner), *map(_effective_topic, entries)}):
+    if populated and (not target or target == source or (
+            target != "未分类" and db.get(WordTopic, (owner, target)) is None and not _has_entries(db, owner, target))):
         raise ValueError("请选择要移入的话题，或移到未分类。")
-    for entry in rows:
-        entry.topic = target
+    result = _move_entries(db, owner, source, target, compact)
     if declaration is not None:
         db.delete(declaration)
-    result = [Word.model_validate(entry) for entry in rows]
     db.commit()
     return result
 

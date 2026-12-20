@@ -76,6 +76,7 @@ class WordUpdate(BaseModel):
 
 
 class WordTopicChange(BaseModel):
+    compact: bool = False
     source: str = Field(min_length=1, max_length=48)
     target: TopicAssignment | None
 

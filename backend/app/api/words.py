@@ -1,6 +1,7 @@
 """Word-bag endpoints: save, organize, review and check collected words."""
 
 from asyncio import wait_for
+from datetime import datetime
 from json import JSONDecodeError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -17,8 +18,9 @@ from app.schemas.word import (
     WordTranslationPrompt, WordTranslationPromptRequest, WordUpdate,
 )
 from app.schemas.word_retest import RetestRating, RetestRound, RetestState, StartRetest
+from app.schemas.word_library import Cursor, Lookup, PageQuery, StudyPage, StudyQuery, WordPage
 from app.services import words as repo
-from app.services import word_retest
+from app.services import word_library, word_retest
 from app.services.deepseek import DeepSeekClient, DeepSeekError
 from app.services.request_receipts import RequestConflict
 from app.services.users import GuestAlreadyClaimed
@@ -118,10 +120,47 @@ async def add_word(
         raise HTTPException(status_code=409, detail={"code": "word_topic_changed", "message": str(exc)}) from exc
 
 
-@router.get("/words", response_model=list[Word])
-def list_words(db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
-               learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
+@router.get("/words", response_model=WordPage | list[Word])
+def list_words(limit: int | None = Query(None, ge=1, le=100), before_time: datetime | None = None,
+               before_id: int | None = Query(None, ge=1, le=2**31 - 1),
+               db: Session = Depends(get_db), client_id: str = Depends(get_client_id),
+               learning_aware: bool = Depends(_word_learning_view)) -> WordPage | list[Word]:
+    if (before_id is None) != (before_time is None):
+        raise HTTPException(422, "Incomplete page cursor")
+    if limit or before_id:
+        after = Cursor(stamp=before_time, id=before_id) if before_id else None
+        return query_words(PageQuery(limit=limit or 30, after=after), db, client_id, learning_aware)
     return [_word_view(word, learning_aware) for word in repo.list_words(db, client_id)]
+
+
+def _reader(owner: str = Depends(get_optional_client_id)) -> str:
+    if not owner:
+        raise HTTPException(400, "A device identifier or login is required")
+    return owner
+
+
+@router.post("/words/query")
+def query_words(body: PageQuery, db: Session = Depends(get_db), owner: str = Depends(_reader),
+                learning_aware: bool = Depends(_word_learning_view)) -> WordPage:
+    page = word_library.page(db, owner, body)
+    if not learning_aware:
+        page.items = [_word_view(word, False) for word in page.items]
+    return page
+
+
+@router.post("/words/study")
+def study_words(body: StudyQuery, db: Session = Depends(get_db), owner: str = Depends(_reader),
+                learning_aware: bool = Depends(_word_learning_view)) -> StudyPage:
+    page = word_library.study(db, owner, body)
+    if not learning_aware:
+        page.items = [_word_view(word, False) for word in page.items]
+    return page
+
+
+@router.post("/words/lookup")
+def lookup_words(body: Lookup, db: Session = Depends(get_db), owner: str = Depends(_reader),
+                 learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
+    return [_word_view(w, learning_aware) for w in word_library.lookup(db, owner, body)]
 
 
 @router.get("/words/due", response_model=list[Word])
@@ -163,13 +202,16 @@ def rate_retest(retest_id: str, position: int, body: RetestRating, db: Session =
         raise HTTPException(409, str(exc)) from exc
 
 
-@router.patch("/words/topics", response_model=list[Word])
+@router.patch("/words/topics")
 def update_topic_group(payload: WordTopicChange, db: Session = Depends(get_db),
                        owner: str = Depends(get_client_id),
-                       learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
+                       learning_aware: bool = Depends(_word_learning_view)) -> list[Word] | dict[str, int]:
     if not payload.source.strip():
         raise HTTPException(422, "请选择一个话题。")
-    words = repo.change_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+    words = repo.change_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None,
+                              compact=payload.compact)
+    if payload.compact:
+        return words
     return [_word_view(word, learning_aware) for word in words]
 
 
@@ -187,15 +229,16 @@ def create_topic(payload: WordTopicCreate, db: Session = Depends(get_db), owner:
     return repo.create_topic(db, owner, name)
 
 
-@router.delete("/words/topics", response_model=list[Word])
+@router.delete("/words/topics")
 def remove_topic(payload: WordTopicChange, db: Session = Depends(get_db),
                  owner: str = Depends(get_client_id),
-                 learning_aware: bool = Depends(_word_learning_view)) -> list[Word]:
+                 learning_aware: bool = Depends(_word_learning_view)) -> list[Word] | dict[str, int]:
     try:
-        words = repo.remove_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None)
+        words = repo.remove_topic(db, owner, payload.source.strip(), (payload.target or "").strip() or None,
+                                  compact=payload.compact)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return [_word_view(word, learning_aware) for word in words]
+    return words if payload.compact else [_word_view(word, learning_aware) for word in words]
 
 
 @router.post("/words/{word_id}/definition", response_model=Word)

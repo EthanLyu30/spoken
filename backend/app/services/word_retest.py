@@ -1,10 +1,12 @@
 """One resumable assessment per owner, with idempotent, scheduled ratings."""
 
+from itertools import islice
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, func, or_, select, true
+from sqlalchemy import JSON, and_, delete, func, insert, literal, or_, select, true
 from sqlalchemy.orm import Session
 
+from app.models.progress import LearningEvent
 from app.models.word import WordEntry
 from app.models.word_retest import WordRetest, WordRetestItem
 from app.schemas.word import Word, WordRecall, WordSource
@@ -88,14 +90,63 @@ def _describe(db: Session, owner: str) -> RetestRound | None:
         reinforcement_deferred=deferred, learning_pending_count=learning_pending_count, next_item=item)
 
 
-def _unadded(db: Session, owner: str, entries: list[WordEntry]):
-    existing = {scene_bookmarks.sentence_key(entry.text) for entry in entries}
+def _unadded(db: Session, owner: str):
+    pending = {}
     for scene, cues in scene_bookmarks.saved_sentences(db, owner):
         for cue in cues:
-            key = scene_bookmarks.sentence_key(cue.sentence)
-            if key not in existing:
-                existing.add(key)
-                yield scene, cue
+            pending.setdefault(scene_bookmarks.sentence_key(cue.sentence), (scene, cue))
+    if not pending:
+        return pending.values()
+
+    # One bind even for a large set of saved hints. Return only candidate keys,
+    # never definitions or examples from the bag.
+    keys = literal(list(pending), type_=JSON)
+    connection = db.connection()
+    if connection.dialect.name == "sqlite":
+        if not connection.info.get("spoken_sentence_key_registered"):
+            connection.connection.dbapi_connection.create_function(
+                "spoken_sentence_key", 1, scene_bookmarks.sentence_key, deterministic=True)
+            connection.info["spoken_sentence_key_registered"] = True
+        key = func.spoken_sentence_key(WordEntry.text)
+        candidate = key.in_(select(func.json_each(keys).table_valued("value").c.value))
+    else:
+        # In the C locale lower() and these whitespace ranges reproduce the
+        # ASCII portion of sentence_key. Stream non-ASCII candidates as well
+        # for exact Python case folding (e.g. Straße matches STRASSE).
+        text = WordEntry.text.collate("C")
+        key = func.btrim(func.regexp_replace(func.lower(text), "[\t-\r\x1c- ]+", " ", "g"))
+        candidate = or_(key.in_(select(func.json_array_elements_text(keys))),
+                        func.octet_length(text) != func.char_length(text))
+    matches = (select(key).distinct().where(WordEntry.client_id == owner, candidate)
+               .execution_options(yield_per=256))
+    with db.scalars(matches) as values:
+        for value in values:
+            pending.pop(scene_bookmarks.sentence_key(value), None)
+            if not pending:
+                break
+    return pending.values()
+
+
+def _import_scene(db: Session, owner: str) -> None:
+    missing = iter(_unadded(db, owner))
+    table = WordEntry.__table__
+    # Stay below SQLite's historical 999-bind limit, including column defaults.
+    batch_size = 900 // len(table.columns)
+    while batch := list(islice(missing, batch_size)):
+        rows = []
+        for scene, cue in batch:
+            custom = scene.scene_key.startswith("custom-")
+            source = WordSource(key=scene.scene_key, title=scene.title) if custom else None
+            rows.append(dict(client_id=owner, text=cue.sentence, meaning=cue.meaning, example=cue.sentence,
+                kind="sentence", scenario_id="custom" if custom else scene.scene_key, topic=scene.title[:48],
+                source=source.model_dump() if source else None))
+        # Core keeps per-row defaults (including review_mask) keyed by column name.
+        # Pair each receipt with its inserted row, independent of RETURNING order.
+        added = db.execute(table.insert().values(rows).returning(table.c.id, table.c.text, table.c.created_at))
+        db.execute(insert(LearningEvent).values([
+            dict(event_key=str(uuid4()), client_id=owner, event_type="word_collected",
+                 source_id=row.id, occurred_at=row.created_at, word_text=row.text)
+            for row in added]))
 
 
 def _visible_round(round: RetestRound, *, spaced: bool) -> RetestRound:
@@ -106,11 +157,11 @@ def _visible_round(round: RetestRound, *, spaced: bool) -> RetestRound:
 
 
 def read(db: Session, owner: str, *, spaced: bool = False) -> RetestState:
-    entries = words.list_words(db, owner)
-    sentences = sum(entry.kind == "sentence" for entry in entries)
+    total, sentences = db.execute(select(func.count(), func.count().filter(WordEntry.kind == "sentence"))
+                                  .where(WordEntry.client_id == owner)).one()
     current = _describe(db, owner)
-    return RetestState(words=len(entries) - sentences, sentences=sentences,
-        unadded_scene=sum(1 for _ in _unadded(db, owner, entries)),
+    return RetestState(words=total - sentences, sentences=sentences,
+        unadded_scene=len(_unadded(db, owner)),
         round=_visible_round(current, spaced=spaced) if current is not None else None)
 
 
@@ -128,30 +179,26 @@ def begin(db: Session, owner: str, payload: StartRetest, timezone: str) -> Retes
             raise ValueError("本轮还有补练，请刷新页面后继续。")
         db.commit()
         return visible
-    entries = words.list_words(db, owner)
     if payload.include_scene:
-        for scene, cue in _unadded(db, owner, entries):
-            custom = scene.scene_key.startswith("custom-")
-            source = WordSource(key=scene.scene_key, title=scene.title) if custom else None
-            entry = WordEntry(client_id=owner, text=cue.sentence, meaning=cue.meaning, example=cue.sentence,
-                kind="sentence", scenario_id="custom" if custom else scene.scene_key, topic=scene.title[:48],
-                source=source.model_dump() if source else None)
-            words.record_collection(db, entry)
-            entries.append(entry)
+        _import_scene(db, owner)
         progress.stats_and_awards(db, owner, timezone)
-    if not entries:
-        raise ValueError("还没有可以重测的收藏。")
     if previous is not None:
         discard(db, previous.id)
     retest = WordRetest(id=str(uuid4()), client_id=owner)
     db.add(retest)
     db.flush()
-    for position, entry in enumerate(sorted(entries, key=lambda row: (row.kind == "sentence", row.id))):
-        db.add(WordRetestItem(retest_id=retest.id, position=position, word_id=entry.id,
-                             word_created_at=entry.created_at, kind=entry.kind))
-    db.flush()
+    # Freeze every incarnation in one statement, keeping zero-based positions
+    # and putting words and phrases before sentences regardless of mastery.
+    position = func.row_number().over(order_by=(WordEntry.kind == "sentence", WordEntry.id)) - 1
+    snapshot = (select(literal(retest.id), position, WordEntry.id, WordEntry.created_at, WordEntry.kind)
+                .where(WordEntry.client_id == owner))
+    db.execute(insert(WordRetestItem).from_select(
+        ["retest_id", "position", "word_id", "word_created_at", "kind"], snapshot))
     result = _describe(db, owner)
     assert result is not None
+    if not result.words and not result.sentences:
+        db.rollback()  # Keep the previous round if the bag is now empty.
+        raise ValueError("还没有可以重测的收藏。")
     db.commit()
     return result
 

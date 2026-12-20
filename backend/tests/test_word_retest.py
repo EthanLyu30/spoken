@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -9,7 +10,130 @@ from sqlalchemy import event, select
 from app.db import SessionLocal, engine
 from app.main import app
 from app.models.progress import LearningEvent
+from app.models.scene_cues import ScenePreparation
 from app.models.word import WordEntry
+from app.models.word_retest import WordRetestItem
+
+
+@contextmanager
+def _trace_retest():
+    loaded, queries = [], []
+
+    def load(word, _context):
+        loaded.append(word.id)
+
+    def execute(_connection, _cursor, sql, _params, _context, many):
+        queries.append((sql, many))
+
+    event.listen(WordEntry, "load", load)
+    event.listen(engine, "before_cursor_execute", execute)
+    try:
+        yield loaded, queries
+    finally:
+        event.remove(engine, "before_cursor_execute", execute)
+        event.remove(WordEntry, "load", load)
+
+
+@pytest.mark.parametrize("start", [False, True])
+def test_large_retest_only_loads_the_current_card_and_snapshots_in_one_statement(start):
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    path = "/api/words/retest"
+    with SessionLocal() as db:
+        sentence = WordEntry(client_id=owner, text="Earlier sentence.", kind="sentence")
+        phrase = WordEntry(client_id=owner, text="first phrase", kind="phrase", mastered=True)
+        terms = [WordEntry(client_id=owner, text=f"entry {i}", meaning="x" * 1000,
+                           created_at=datetime(2020, 1, 1, microsecond=i), due_at=datetime(2020, 1, 2))
+                 for i in range(256)]
+        db.add_all([sentence, phrase, *terms, WordEntry(client_id=uuid4().hex, text="other")])
+        db.commit()
+    with _trace_retest() as (loaded, queries):
+        state = client.post(path, json={}).json() if start else client.get(path).json()
+    assert (state["words"], state["sentences"]) == (257, 1)
+    assert loaded == ([phrase.id] if start else [])
+    assert not any("words.text" in sql for sql, _ in queries if sql.startswith("SELECT"))
+    if not start:
+        assert state["unadded_scene"] == 0 and state["round"] is None
+        assert len(queries) <= 3
+        return
+    assert state["next_item"]["word"]["id"] == phrase.id
+    inserts = [(sql, many) for sql, many in queries if sql.startswith("INSERT INTO word_retest_items")]
+    assert len(inserts) == 1 and not inserts[0][1]
+    with SessionLocal() as db:
+        snapshot = db.execute(select(WordRetestItem.position, WordRetestItem.word_id,
+            WordRetestItem.word_created_at, WordRetestItem.kind)
+            .where(WordRetestItem.retest_id == state["id"]).order_by(WordRetestItem.position)).all()
+    assert snapshot == [(i, item.id, item.created_at, item.kind)
+                        for i, item in enumerate([phrase, *terms, sentence])]
+    with _trace_retest() as (loaded, _):
+        assert client.get(path).json()["round"] == state
+    assert loaded == [phrase.id]
+
+
+def test_scene_import_matches_legacy_text_across_kinds_and_batches_only_missing_receipts():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    path = "/api/words/retest"
+
+    def scene(key, title, *sentences):
+        return ScenePreparation(client_id=owner, scene_key=key, title=title, revision=1, cues=[
+            {"id": str(i), "kind": "pattern", "keyword": text, "sentence": text, "meaning": title}
+            for i, text in enumerate(sentences)])
+
+    new = [f"Another sentence {i}." for i in range(63)] + ["Alone."]
+    custom_key = "custom-" + "a" * 64
+    with SessionLocal() as db:
+        db.add_all([
+            WordEntry(client_id=owner, text="  wHERE\t  IS \n  IT? ", kind="phrase"),
+            WordEntry(client_id=owner, text="Straße\u00a0number\u3000one.", kind="sentence"),
+            WordEntry(client_id=uuid4().hex, text=new[0], kind="sentence"),
+            scene("hotel", "B", "ANOTHER   sentence 0.", "STRASSE NUMBER ONE."),
+            scene("airport", "A", "Where is it?", *new[:-1]),
+            scene(custom_key, "C", new[-1]),
+        ])
+        db.commit()
+    with _trace_retest() as (loaded, reads):
+        preview = client.get(path).json()
+    assert preview == {"words": 1, "sentences": 1, "unadded_scene": len(new), "round": None}
+    assert loaded == [] and len(reads) <= 4
+    with _trace_retest() as (loaded, writes):
+        started = client.post(path, json={"include_scene": True}).json()
+    assert (started["words"], started["sentences"]) == (1, 65)
+    assert loaded == [started["next_item"]["word"]["id"]]
+    for table in ("words", "learning_events"):
+        batches = [many for sql, many in writes if sql.startswith(f"INSERT INTO {table} ")]
+        assert 0 < len(batches) <= 3 and not any(batches)
+    assert client.post(path, json={"include_scene": True}).json() == started
+    assert client.get(path).json()["unadded_scene"] == 0
+    with SessionLocal() as db:
+        imported = db.scalars(select(WordEntry).where(WordEntry.client_id == owner,
+            WordEntry.scenario_id != "").order_by(WordEntry.id)).all()
+        events = db.scalars(select(LearningEvent).where(LearningEvent.client_id == owner,
+            LearningEvent.event_type == "word_collected")).all()
+    assert [word.text for word in imported] == new
+    assert imported[0].scenario_id == "airport" and imported[0].source is None
+    assert imported[-1].scenario_id == "custom" and imported[-1].topic == "C"
+    assert imported[-1].source == {"key": custom_key, "title": "C", "previous_partner_message": ""}
+    assert [word.review_mask for word in imported] == [3] * 63 + [1]
+    assert sorted((e.source_id, e.word_text, e.occurred_at) for e in events) == [
+        (word.id, word.text, word.created_at) for word in imported]
+
+
+def test_replacing_a_round_with_an_empty_bag_keeps_the_frozen_round():
+    owner = uuid4().hex
+    client = TestClient(app, headers={"X-Client-Id": owner})
+    path = "/api/words/retest"
+    assert client.post(path, json={}).status_code == 422
+    assert client.get(path).json()["round"] is None
+    with SessionLocal() as db:
+        db.add(WordEntry(client_id=owner, text="old word"))
+        db.commit()
+    started = client.post(path, json={}).json()
+    assert client.delete(f"/api/words/{started['next_item']['word']['id']}").status_code == 204
+    after = client.get(path).json()
+    assert after["round"]["skipped"] == 1 and after["round"]["next_item"] is None
+    assert client.post(path, json={"replace_id": started["id"]}).status_code == 422
+    assert client.get(path).json() == after
 
 
 def test_retest_freezes_both_tabs_persists_each_rating_once_and_skips_deleted_items():
