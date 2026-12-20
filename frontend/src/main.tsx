@@ -11,13 +11,16 @@ import "./product-feedback.css";
 import { bootstrapLocalSpeechModels } from "./lib/localSpeech/bootstrap";
 import { initializeAuthSync } from "./lib/authSync";
 import { initializeAsrTelemetryRecovery } from "./lib/telemetry";
+import { initializeScoreRecovery } from "./lib/pronunciationSaves";
 import { observePageQuality } from "./lib/pageQuality";
 
 const cleanupAuthSync = initializeAuthSync();
+const stopScoreRecovery = initializeScoreRecovery();
 const stopAsrTelemetryRecovery = initializeAsrTelemetryRecovery();
 observePageQuality();
 if (import.meta.hot) import.meta.hot.dispose(() => {
   cleanupAuthSync();
+  stopScoreRecovery();
   stopAsrTelemetryRecovery();
 });
 

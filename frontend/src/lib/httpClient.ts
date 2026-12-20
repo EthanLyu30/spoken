@@ -15,7 +15,7 @@ import { isDeletedPractice } from "./practiceRecordStatus";
 import { ApiError, authHeader, BASE_URL, DEFAULT_TIMEOUT, requestError, wordLearningHeader } from "./httpCommon";
 import {
   currentTransition, latestTransitionOutcome, queuedWrite, scheduleLateClaimRetry, retainLateClaimedWrite,
-  isOwnerWrite, isWordPreparation, bindsHistoryIdentity, pendingWrites,
+  isOwnerWrite, isWordPreparation, bindsHistoryIdentity, historyReceipt, pendingWrites,
 } from "./ownerWrites";
 
 // These endpoints return public content independent of the learner. Ordinary
@@ -54,7 +54,8 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
   // Only a guest write can be waiting for a guest→account transition. If a
   // token is already present (e.g. account B), keep that write under B and do
   // not adopt someone else's in-flight registration.
-  const transition = ownerWrite && !getToken() ? currentTransition() : null;
+  const receipt = ownerWrite ? historyReceipt(path, init) : undefined;
+  const transition = ownerWrite && !getToken() ? currentTransition(receipt) : null;
   // A write from a different guest must never adopt this transition. Account
   // writes also bypass it; they keep their own token identity.
   const matchingTransition = transition && transition.guestId === requestGuestId ? transition : null;
@@ -94,10 +95,15 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
   if (ownerWrite) {
     let resolve!: () => void;
     const settled = new Promise<void>((done) => { resolve = done; });
-    const entry: { error: unknown | null } = { error: null };
+    const entry: { error: unknown | null; receipt?: string } = { error: null, receipt };
     pendingWrites.set(settled, entry);
     settlePending = (error) => {
       entry.error = generation === getAuthGeneration() ? error ?? null : null;
+      if (!error && entry.receipt && generation === getAuthGeneration()) {
+        for (const [key, previous] of pendingWrites) {
+          if (previous.error && previous.receipt === entry.receipt) pendingWrites.delete(key);
+        }
+      }
       if (!entry.error) pendingWrites.delete(settled);
       resolve();
     };
@@ -153,7 +159,9 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
     settlePending?.();
     return data;
   } catch (error) {
-    settlePending?.(isDeletedPractice(error) ? undefined : error);
+    const retiredRating = receipt && /^\/api\/words\/\d+\/review$/.test(path) &&
+      error instanceof ApiError && (error.status === 404 || error.code === "word_changed");
+    settlePending?.(isDeletedPractice(error) || retiredRating ? undefined : error);
     throw error;
   }
 }

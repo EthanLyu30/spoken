@@ -43,6 +43,18 @@ beforeEach(() => {
   vi.spyOn(api, "getCoaching").mockResolvedValue({ revision: "empty", examples: [], patterns: [] });
 });
 
+it("can recover pending pronunciation results after leaving the original sentence", async () => {
+  const { queueScore } = await import("../lib/pronunciationSaves");
+  const { getAuthGeneration } = await import("../lib/authToken");
+  const row = queueScore("Only the original line.", 93, getAuthGeneration());
+  const post = vi.spyOn(api, "savePractice").mockResolvedValue(record(31, 93));
+  show();
+  const retry = await screen.findByRole("button", { name: "重试保存评分" });
+  await act(async () => fireEvent.click(retry));
+  expect(post).toHaveBeenCalledWith("pronunciation", 93, row.text, "", undefined, row.key);
+  expect(screen.queryByRole("button", { name: "重试保存评分" })).toBeNull();
+});
+
 it("paginates older interviews independently from the trends and discards them on account change", async () => {
   mock.records = Array.from({ length: 100 }, (_, i) => record(101 - i, 4, 5));
   const reads = vi.spyOn(api, "request").mockResolvedValue([record(1, 3, 5)]);

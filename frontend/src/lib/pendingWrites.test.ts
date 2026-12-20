@@ -80,6 +80,19 @@ it("waits for an in-flight guest save before registration can switch identity", 
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
+it("retires the failed guest save only after confirmation of the same practice receipt", async () => {
+  const submit = (key: string) => savePractice("pronunciation", 85, "Hello", "", undefined, key);
+  vi.stubGlobal("fetch", vi.fn()
+    .mockRejectedValueOnce(new Error("first delivery lost"))
+    .mockRejectedValueOnce(new Error("unrelated write lost"))
+    .mockResolvedValueOnce(Response.json({ id: 12 })));
+  await expect(submit("first")).rejects.toThrow("first delivery lost");
+  await expect(submit("other")).rejects.toThrow("unrelated write lost");
+  await submit("first");
+  await expect(flushPendingWrites()).rejects.toThrow("unrelated write lost");
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
 it("fails the flush when a tracked guest save fails, so registration can abort", async () => {
   const fetchMock = vi.fn(async () => new Response(JSON.stringify({ detail: "save unavailable" }), {
     status: 503,

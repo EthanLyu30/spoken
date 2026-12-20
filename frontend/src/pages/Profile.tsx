@@ -47,18 +47,10 @@ export default function Profile() {
   const [allBadges, setAllBadges] = useState(false);
   const settings = tab === "voice";
   const accountSettings = tab === "account";
-  const words = useWords((s) => s.words);
-  const wordsKnown = useWords((s) => s.fetchedOnce && !s.error);
-  const ensureLoaded = useWords((s) => s.ensureLoaded);
+  const libraryTotal = useWords(s => s.library?.total ?? (s.fetchedOnce && !s.error ? s.words.length : undefined));
   const userId = useAuth((s) => s.user?.id ?? null);
   const { sessions, stats, practice, status, errors, pending, reload } = useProfileData(userId, !settings && !accountSettings);
   const { hash } = useLocation();
-
-  // Re-fetch when the account changes (login/logout) so stats/history follow
-  // the new owner; the word bag is reset+refetched by the auth store itself.
-  useEffect(() => {
-    if (!settings && !accountSettings) ensureLoaded();
-  }, [ensureLoaded, userId, settings, accountSettings]);
 
   useEffect(() => {
     if (hash && !settings && !accountSettings && status === "ready")
@@ -68,7 +60,6 @@ export default function Profile() {
   }, [hash, settings, accountSettings, status]);
 
   const sessionCount = stats?.total_sessions ?? sessions.length;
-  const wordCount = words.length;
   const scoredSessions = sessions.flatMap(({overall}) => overall === null ? [] : [overall]);
   const avg = scoredSessions.length
     ? Math.round(scoredSessions.reduce((a, score) => a + score, 0) / scoredSessions.length)
@@ -219,7 +210,7 @@ export default function Profile() {
                   />
                   <Stat
                     icon={<Sparkles className="h-4 w-4" />}
-                    value={stats?.words_count ?? (wordsKnown ? wordCount : "—")}
+                    value={stats?.words_count ?? libraryTotal ?? "—"}
                     label="收藏词"
                   />
                   <Stat

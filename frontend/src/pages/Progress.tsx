@@ -34,7 +34,22 @@ import { correctionDrills, isCorrectionCategory } from "../lib/practiceCorrectio
 import { recordCreationQuery } from "../lib/practiceRecordStatus";
 import { invalidateProgress } from "../lib/progressCache";
 import { forgetSavedSession } from "../lib/sessionSave";
+import { retryScores, scoreSnapshot, subscribeScores } from "../lib/pronunciationSaves";
 import { HistoryActions, HistoryDeleteDialog } from "./ProgressHistoryActions";
+
+function PendingPronunciationScores() {
+  const rows = useSyncExternalStore(subscribeScores, scoreSnapshot, scoreSnapshot);
+  const [saving, setSaving] = useState(false);
+  if (!rows.length) return null;
+  return <div className="learning-notice" role="status">
+    {rows.length} 条跟读评分尚未保存，无需重新录音。
+    {rows.some(row => row.memoryOnly) && "本机存储不可用，请在离开前重试。"}
+    <button disabled={saving} onClick={async () => {
+      setSaving(true);
+      try { await retryScores(); } finally { setSaving(false); }
+    }}>{saving ? "正在保存…" : "重试保存评分"}</button>
+  </div>;
+}
 
 const EChart = lazy(() =>
   import("../components/EChart").then((module) => ({ default: module.EChart })),
@@ -357,6 +372,7 @@ export default function Progress() {
           </button>
         </header>
         <BrowserGuestHistory key={owner} />
+        <PendingPronunciationScores />
         {errors.length > 0 && (
           <div className="learning-notice" role="status">
             部分记录暂时未能更新，已加载的内容仍可查看。

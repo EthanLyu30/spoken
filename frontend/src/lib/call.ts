@@ -16,7 +16,7 @@ import { hasSustainedAudio, summarizeAsrInput } from "./incrementalPcm";
 import { ASR_QUOTA_MESSAGE, isAsrQuotaError } from "./asrQuota";
 import { asrFailure, asrFallbackReason, AsrUserCancellation, type AsrFallbackReason, type AsrInput } from "./asrDiagnostics";
 
-export type CallPhase = "listening" | "thinking" | "speaking";
+export type CallPhase = "listening" | "thinking" | "speaking" | "reconnecting";
 
 export interface CallCallbacks {
   onPhase: (p: CallPhase) => void;
@@ -44,12 +44,11 @@ export interface CallCallbacks {
     signal: AbortSignal,
   ) => Promise<void | "cancelled">;
   /**
-   * Barge-in: the user started talking over Pip. Called while in the "speaking"
-   * phase; the caller should stop the in-flight read-aloud so the user can take
-   * the turn back. Optional — barge-in is only armed when this is provided.
+   * Stop in-flight speech and discard unfinished reply text on barge-in or a
+   * microphone disconnect. Barge-in is only armed when this is provided.
    */
   interrupt?: () => void;
-  onError: (message: string) => void;
+  onError: (message: string, status?: "ended") => void;
 }
 
 export interface VoiceCall {
@@ -97,13 +96,12 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
   let ended = false;
-  let busy = false; // ignore mic while thinking / speaking
   let speaking = false; // Pip is currently reading a reply aloud (barge-in armed)
   let bargeMs = 0; // accumulated loud-speech time during Pip's turn
   let reconnecting = false;
   let rate = 16000;
   let graphGeneration = 0;
-  let turnGeneration = 0;
+  // The active turn owns both the mic lock and its asynchronous callbacks.
   let turnController: AbortController | null = null;
   let bargeFrames: Float32Array[] = [];
 
@@ -136,18 +134,19 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
         bindInteraction(signal, interactionId);
         opened = await openAsrStream({
           onPartial: (t) => {
-            if (asr === opened && !signal.aborted && !ended && t.trim()) partialSeen = true;
-            if (!signal.aborted && !ended && !busy) cb.onPartial?.(t);
+            if (asr !== opened || signal.aborted || ended) return;
+            if (t.trim()) partialSeen = true;
+            if (!turnController) cb.onPartial?.(t);
           },
           onClose: (error, reason) => {
             if (asr === opened) {
-              if (!busy && started) earlyFinal = reason === "early_final";
+              if (!turnController && started) earlyFinal = reason === "early_final";
               asr = null;
               liveError = error;
             }
           },
         }, "en_us", signal, { directFinalTimeoutMs: DIRECT_CALL_FINAL_TIMEOUT_MS });
-        if (ended || signal.aborted || busy || !started) {
+        if (ended || signal.aborted || turnController || !started) {
           opened.close();
           return;
         }
@@ -188,6 +187,20 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     cloudFramesSent = 0;
   };
 
+  const releaseTurn = () => {
+    turnController = null;
+    speaking = false;
+    bargeMs = 0;
+    bargeFrames = [];
+  };
+
+  const cancelTurn = (reason?: unknown) => {
+    const controller = turnController;
+    releaseTurn();
+    reset();
+    controller?.abort(reason);
+  };
+
   const selectAsr = () => {
     turnCaptureStartedAt = performance.now();
     liveError = undefined;
@@ -208,15 +221,12 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     let outcome: "ok" | "error" | "timeout" | "cancelled" = "ok";
     let recognizing = true;
     let firstAudio = false;
-    const generation = ++turnGeneration;
     const controller = new AbortController();
     turnController = controller;
     const { signal } = controller;
     bindInteraction(signal, interactionId);
     const asrTimer = setTimeout(() => controller.abort(new DOMException("Recognition deadline", "TimeoutError")), asrTurnBudgetMs(pcm) + 8_000);
     if (asr) bindInteraction(asr, interactionId);
-    busy = true;
-    bargeFrames = [];
     try {
       cb.onPhase("thinking");
       // Prefer the streaming final (already mid-flight); fall back to a buffered
@@ -265,7 +275,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
         // (via the callback) as soon as the first sentence starts. That's also
         // when we arm barge-in so the user can talk over Pip.
         const playback = await cb.reply(text, pcm, () => {
-          if (ended || signal.aborted || generation !== turnGeneration) return;
+          if (ended || signal.aborted || turnController !== controller) return;
           if (!firstAudio) {
             firstAudio = true;
             reportTiming("voice.first_audio", performance.now() - startedAt, { interactionId });
@@ -286,6 +296,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
       }
     } catch (error) {
       outcome = asrFailure(error, signal, ended).outcome;
+      if (turnController !== controller) return;
       if (outcome === "timeout") cb.onError(recognizing ? "语音识别等待超时，请再说一次。" : "回复等待超时，请再试一次。");
       else if (outcome === "error") cb.onError(isAsrQuotaError(error) ? ASR_QUOTA_MESSAGE : "这一句没接上，继续说就好～");
     } finally {
@@ -293,11 +304,8 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
       reportTiming("voice.complete", performance.now() - startedAt, { interactionId,
         ...(emptyInput && !signal.aborted ? { asr_reason: "empty", asr_input: emptyInput } : {}),
         outcome: signal.aborted ? asrFailure(undefined, signal, ended).outcome : outcome });
-      if (generation === turnGeneration) {
-        busy = false;
-        speaking = false;
-        bargeMs = 0;
-        bargeFrames = [];
+      if (turnController === controller) {
+        releaseTurn();
         if (!ended) cb.onPhase("listening");
       }
     }
@@ -308,18 +316,12 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     if (ended || !speaking) return;
     const buffered = bargeFrames;
     const speechDuration = bargeMs;
-    turnGeneration += 1;
-    turnController?.abort();
-    speaking = false;
-    bargeMs = 0;
-    busy = false; // reopen the mic immediately for the user's new utterance
-    reset();
+    cancelTurn();
     turnInteractionId = newInteractionId();
     collected = buffered;
     utterMs = buffered.reduce((sum, frame) => sum + frame.length / rate * 1000, 0);
     speechMs = speechDuration;
     started = true;
-    bargeFrames = [];
     selectAsr();
     cb.interrupt?.(); // stop the in-flight read-aloud
     if (!ended) cb.onPhase("listening");
@@ -342,7 +344,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
     const rms = Math.sqrt(sum / buf.length);
 
-    if (busy) {
+    if (turnController) {
       // Mic is otherwise ignored while Pip thinks/speaks — but during "speaking"
       // we listen for the user cutting in (barge-in), if the caller supports it.
       if (speaking && cb.interrupt) {
@@ -407,7 +409,10 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     stream = acquired;
     for (const track of stream.getAudioTracks()) {
       track.onended = () => {
-        if (!ended) void reconnect("麦克风已断开");
+        if (ended || generation !== graphGeneration) return;
+        // A replacement can disappear before its audio context has resumed.
+        if (reconnecting) teardownGraph();
+        else void reconnect();
       };
     }
     return true;
@@ -421,7 +426,9 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     ctx = audioContext;
     await audioContext.resume();
     if (ended || generation !== graphGeneration || identityGeneration !== getAuthGeneration()) { await audioContext.close().catch(() => undefined); return false; }
-    const audioProcessor = await createCaptureProcessor(audioContext, onAudio);
+    const audioProcessor = await createCaptureProcessor(audioContext, samples => {
+      if (generation === graphGeneration) onAudio(samples);
+    });
     if (ended || generation !== graphGeneration || identityGeneration !== getAuthGeneration()) {
       audioProcessor.disconnect();
       await audioContext.close().catch(() => undefined);
@@ -466,26 +473,36 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     stream = null;
   }
 
-  async function reconnect(reason: string) {
+  async function reconnect() {
     if (ended || reconnecting) return;
     reconnecting = true;
-    busy = false;
-    cb.onError(`${reason}，正在重连…`);
+    // Never join speech, recognition or playback across two microphones.
+    const interrupted = turnController !== null;
+    const clearCaption = started && partialSeen;
+    cancelTurn();
+    invalidateCloudStream();
     teardownGraph();
-    reset();
+    if (interrupted) cb.interrupt?.();
+    if (clearCaption) cb.onPartial?.("");
+    cb.onPhase("reconnecting");
     for (let attempt = 1; attempt <= MAX_RECONNECT && !ended; attempt++) {
       try {
-        if (!(await acquireMic()) || !(await buildGraph())) { reconnecting = false; return; }
-        reconnecting = false;
-        if (!ended) cb.onPhase("listening");
-        return;
+        if (await acquireMic() && await buildGraph() && stream) {
+          reconnecting = false;
+          if (!ended) cb.onPhase("listening");
+          return;
+        }
       } catch {
-        teardownGraph();
-        if (!ended) await delay(700 * attempt);
+        // Retry failed grants and interrupted graph setup within the same limit.
       }
+      teardownGraph();
+      if (!ended && attempt < MAX_RECONNECT) await delay(700 * attempt);
     }
     reconnecting = false;
-    if (!ended) cb.onError("麦克风重连失败，请切回打字，或重新开始通话。");
+    if (!ended) {
+      end();
+      cb.onError("麦克风重连失败，请切回打字，或重新开始通话。", "ended");
+    }
   }
 
   function end(source?: "user") {
@@ -501,8 +518,7 @@ export async function startVoiceCall(cb: CallCallbacks, signal?: AbortSignal): P
     ended = true;
     unsubscribeIdentity();
     lifetime.abort(reason);
-    turnGeneration += 1;
-    turnController?.abort(reason);
+    cancelTurn(reason);
     clearInterval(keepAlive);
     keepAlive = undefined;
     invalidateCloudStream(reason);

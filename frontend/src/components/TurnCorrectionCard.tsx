@@ -26,6 +26,7 @@ import { PronunciationFeedback } from "./PronunciationFeedback";
 import { getAuthGeneration } from "../lib/authToken";
 import { bindInteraction, getInteraction, reportTiming } from "../lib/telemetry";
 import { correctionDrills, isCorrectionCategory } from "../lib/practiceCorrections";
+import { useWordLookup } from "../hooks/useWordLookup";
 import { useWords } from "../store/words";
 
 type LoadState<T> =
@@ -70,22 +71,19 @@ export function TurnCorrectionCard(props: TurnCorrectionCardProps) {
   const canAssessPronunciation = Boolean(props.meta.spokenText && props.meta.pcm);
   const suggestion = textState.data?.suggestion.trim() ?? "";
   const saved = useWords(state => suggestion ? state.words.find(word => word.text === suggestion) : undefined);
-  const ensureWordsLoaded = useWords(state => state.ensureLoaded);
   const saveable = suggestion.length > 0 && Array.from(suggestion).length <= 600;
   const favorite = props.markedIssues?.some(mark => mark.self_marked && (mark.suggestion || mark.original) === suggestion);
   const existingSentence = saved && saved.id > 0 && saved.kind === "sentence";
   const canAttach = !!props.onSaveFavorite && existingSentence && !favorite;
 
-  useEffect(() => {
-    if (open && suggestion && owner === getAuthGeneration()) ensureWordsLoaded();
-  }, [open, suggestion, owner, ensureWordsLoaded]);
+  const lookup = useWordLookup(open && saveable && !favorite && owner === getAuthGeneration() ? suggestion : "");
 
   useEffect(() => {
     if (saved && saved.id > 0) setAttemptedSave("");
   }, [saved]);
 
   function saveSuggestion() {
-    if (!saveable || favorite || owner !== getAuthGeneration()) return;
+    if (!lookup.ready || !saveable || favorite || owner !== getAuthGeneration()) return;
     const existing = useWords.getState().words.find(word => word.text === suggestion);
     if (existing) {
       if (existing.id > 0 && existing.kind === "sentence") props.onSaveFavorite?.(Promise.resolve(suggestion));
@@ -246,10 +244,12 @@ export function TurnCorrectionCard(props: TurnCorrectionCardProps) {
               </p>
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3">
                 <p className="text-[0.62rem] font-bold text-leaf-deep">推荐表达</p>
-                {saveable && <button type="button" onClick={saveSuggestion} disabled={favorite || (!!saved && !canAttach)}
+                {lookup.failed ? <button type="button" className="ui-link text-xs" onClick={lookup.retry}>
+                  重试读取收藏
+                </button> : saveable && <button type="button" onClick={saveSuggestion} disabled={!lookup.ready || favorite || (!!saved && !canAttach)}
                   className="inline-flex min-h-8 items-center gap-1.5 text-xs font-semibold text-coral-deep disabled:text-muted">
                   <Bookmark size={14} aria-hidden="true" fill={favorite || existingSentence ? "currentColor" : "none"} />
-                  {favorite ? "已收藏" : canAttach ? "在小结中收藏" : existingSentence ? "已收藏" :
+                  {!lookup.ready ? "正在读取收藏…" : favorite ? "已收藏" : canAttach ? "在小结中收藏" : existingSentence ? "已收藏" :
                     saved ? saved.id > 0 ? "生词本已有同文" : "收藏中…" : "收藏推荐表达"}
                 </button>}
               </div>

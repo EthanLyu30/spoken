@@ -2,7 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { getWords, postPronunciation, postTurnCorrection, postWord, type Word } from "../lib/api";
+import { getWords, lookupWords, postPronunciation, postTurnCorrection, postWord, type Word } from "../lib/api";
 import { useWords } from "../store/words";
 import { DictionaryProvider } from "./dictionary/DictionaryProvider";
 import { TurnCorrectionCard } from "./TurnCorrectionCard";
@@ -11,6 +11,7 @@ vi.mock("../lib/api", () => ({
   postTurnCorrection: vi.fn(),
   postPronunciation: vi.fn(),
   getWords: vi.fn(),
+  lookupWords: vi.fn(),
   postWord: vi.fn(),
 }));
 
@@ -56,6 +57,7 @@ describe("TurnCorrectionCard", () => {
   beforeEach(() => {
     useWords.getState().reset();
     vi.mocked(getWords).mockReset().mockResolvedValue([]);
+    vi.mocked(lookupWords).mockReset().mockResolvedValue([]);
     vi.mocked(postWord).mockReset();
     vi.mocked(postTurnCorrection).mockReset();
     vi.mocked(postPronunciation).mockReset();
@@ -252,8 +254,13 @@ describe("TurnCorrectionCard", () => {
     const user = userEvent.setup();
     const firstView = renderWithDictionary(card);
     expect(screen.queryByRole("button", { name: /收藏/ })).not.toBeInTheDocument();
+    expect(lookupWords).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "即时纠错" }));
     const heading = await screen.findByText("推荐表达");
+    expect(getWords).not.toHaveBeenCalled();
+    expect(lookupWords).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ texts: [suggestion] }), expect.any(AbortSignal),
+    );
     await user.dblClick(within(heading.parentElement!).getByRole("button", { name: "收藏推荐表达" }));
     expect(postWord).toHaveBeenCalledExactlyOnceWith({ text: suggestion, example: suggestion, scenario_id: "airport", kind: "sentence",
       previous_partner_message: "Where are you flying today?" });
@@ -264,7 +271,7 @@ describe("TurnCorrectionCard", () => {
 
     firstView.unmount();
     useWords.getState().reset();
-    vi.mocked(getWords).mockResolvedValueOnce([saved]);
+    vi.mocked(lookupWords).mockResolvedValueOnce([saved]);
     renderWithDictionary(card);
     await user.click(screen.getByRole("button", { name: "即时纠错" }));
     expect(await screen.findByRole("button", { name: "已收藏" })).toBeDisabled();
@@ -293,7 +300,7 @@ describe("TurnCorrectionCard", () => {
   it("attaches an already collected sentence to this turn only when the learner chooses it", async () => {
     const previous = { id: 23, text: correction.suggestion, example: correction.suggestion, meaning: "我很喜欢它。",
       scenario_id: "airport", kind: "sentence" as const, mastered: false, created_at: "2026-11-25T08:00:00" };
-    vi.mocked(getWords).mockResolvedValueOnce([previous]);
+    vi.mocked(lookupWords).mockResolvedValueOnce([previous]);
     const onSaveFavorite = vi.fn();
     const user = userEvent.setup();
     renderWithDictionary(<TurnCorrectionCard scenarioId="cafe" text={correction.original} previousPartnerMessage="Hello."

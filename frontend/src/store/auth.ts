@@ -9,6 +9,8 @@ import { rotateClientId } from "../lib/clientId";
 import { useWords } from "./words";
 import { useSession } from "./session";
 import { invalidateProgress } from "../lib/progressCache";
+import { flushGuestConversations } from "../lib/reportDraft";
+import { pendingScores, sendScore } from "../lib/pronunciationSaves";
 
 interface AuthState {
   user: AuthUser | null;
@@ -93,7 +95,20 @@ export const useAuth = create<AuthState>((set, get) => ({
         completeOwnerTransition("unknown", undefined, "registration was superseded", transition.id);
         return;
       }
+      // Drain durable submissions before enabling the transition queue. A write
+      // inside that queue must wait for registration and would deadlock here.
+      const checkpoints = await flushGuestConversations(transition.guestId, generation);
+      for (const row of pendingScores()) {
+        if (!isCurrent() || row.owner !== "guest:" + transition.guestId) break;
+        await sendScore(row);
+      }
+      if (isCurrent()) await useWords.getState().flushGuestReviews(transition.guestId, generation);
+      if (!isCurrent()) {
+        completeOwnerTransition("unknown", undefined, "registration was superseded", transition.id);
+        return;
+      }
       if (claim) enableOwnerWriteQueue(transition.id);
+      else if (checkpoints.size) enableOwnerWriteQueue(transition.id, [...checkpoints.keys()]);
       // Save completed practice and words before moving the guest history.
       await flushPendingWrites();
       if (!isCurrent()) {
@@ -111,14 +126,13 @@ export const useAuth = create<AuthState>((set, get) => ({
         completeOwnerTransition("unknown", undefined, "registration was superseded", transition.id);
         return;
       }
+      const migrated = response.claim?.claimed === true || response.claim?.migrated === true;
+      if (migrated) for (const settle of checkpoints.values()) settle();
       setToken(token);
       writeCachedUser(token, user);
       set({ user, resolving: false, resolutionError: false });
-      // A received 201 identifies this exact registration. On a compatible
-      // backend respect an explicit refusal to move an already-claimed guest.
-      const claimConfirmed = response.claim == null
-        || response.claim.claimed
-        || response.claim.migrated === true;
+      // A ticketless upgrade cannot follow an unconfirmed migration.
+      const claimConfirmed = migrated || (response.claim == null && !checkpoints.size);
       completeOwnerTransition(
         claimConfirmed ? "success" : "failed",
         claimConfirmed ? user.id : undefined,

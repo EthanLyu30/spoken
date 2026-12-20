@@ -312,6 +312,117 @@ it("updates cached mastery when a spaced review demotes a mastered word", async 
   expect(useWords.getState().words[0]).toMatchObject({ mastered: false, familiarity: "forgot" });
 });
 
+const dueWord: Word = { ...word, created_at: "2026-12-01T11:00:00.123456", familiarity: "familiar", box: 1,
+  last_reviewed: "2026-12-02T11:00:00", due_at: "2026-12-03T11:00:00" };
+const missed: Word = { ...dueWord, familiarity: "forgot", box: 0,
+  last_reviewed: "2026-12-03T11:05:00", due_at: "2026-12-03T11:35:00" };
+
+it.each(["offline", "response lost"])("keeps manual mastery after refresh when a due miss failed (%s)", async failure => {
+  let server = dueWord;
+  api.reviewWord.mockImplementationOnce(async () => {
+    if (failure === "response lost") server = missed;
+    throw new Error(failure);
+  }).mockImplementation(async () => {
+    // An already committed receipt returns the current row without applying the miss again.
+    if (failure === "offline") server = missed;
+    return server;
+  });
+  api.patchWord.mockImplementation(async (_target: Word, mastered: boolean) => {
+    server = { ...server, mastered };
+    return server;
+  });
+  api.getWords.mockImplementation(async () => [server]);
+  useWords.setState({ words: [dueWord], fetchedOnce: true });
+  await expect(useWords.getState().review(dueWord, false, "miss-offline", "due", "missed")).rejects.toThrow(failure);
+  useWords.getState().toggleMaster(dueWord);
+  await flush();
+  await useWords.getState().refresh();
+  await flush();
+
+  expect(server).toEqual({ ...missed, mastered: true });
+  expect(useWords.getState().words).toEqual([server]);
+  expect(api.reviewWord).toHaveBeenCalledTimes(2);
+  expect(api.reviewWord).toHaveBeenNthCalledWith(2, dueWord.id, false, undefined, "miss-offline", dueWord.created_at, "due", "missed");
+  expect(api.reviewWord.mock.invocationCallOrder[1]).toBeLessThan(api.patchWord.mock.invocationCallOrder[0]);
+});
+
+it("rolls back mastery while an older review is unconfirmed and retries it on the next toggle", async () => {
+  api.reviewWord.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("still offline"))
+    .mockResolvedValueOnce(missed);
+  api.patchWord.mockResolvedValue({ ...missed, mastered: true });
+  useWords.setState({ words: [dueWord] });
+  await expect(useWords.getState().review(dueWord, false, "retry-miss", "due", "missed")).rejects.toThrow("offline");
+  useWords.getState().toggleMaster(dueWord);
+  await flush();
+  expect(api.patchWord).not.toHaveBeenCalled();
+  expect(useWords.getState().words).toEqual([dueWord]);
+
+  useWords.getState().toggleMaster(dueWord);
+  await flush();
+  expect(api.reviewWord.mock.calls.map(call => call[3])).toEqual(["retry-miss", "retry-miss", "retry-miss"]);
+  expect(api.patchWord).toHaveBeenCalledOnce();
+  expect(useWords.getState().words).toEqual([{ ...missed, mastered: true }]);
+});
+
+it("keeps rapid toggles between an in-flight miss that fails and a later review", async () => {
+  const saving = deferred<Word>(), recovering = deferred<Word>();
+  const later: Word = { ...missed, familiarity: "uncertain" };
+  api.reviewWord.mockReturnValueOnce(saving.promise).mockReturnValueOnce(recovering.promise).mockResolvedValueOnce(later);
+  api.patchWord.mockImplementation(async (_target: Word, mastered: boolean) => ({ ...missed, mastered }));
+  useWords.setState({ words: [dueWord] });
+  const failed = expect(useWords.getState().review(dueWord, false, "in-flight", "due", "missed")).rejects.toThrow("offline");
+  useWords.getState().toggleMaster(dueWord);
+  useWords.getState().toggleMaster(dueWord);
+  const newer = useWords.getState().review(dueWord, "uncertain", "later", "early");
+  saving.reject(new Error("offline"));
+  await failed;
+  await flush();
+  expect(api.patchWord).not.toHaveBeenCalled();
+  expect(useWords.getState().words[0].mastered).toBe(false);
+  recovering.resolve(missed);
+  await newer;
+  expect(api.reviewWord.mock.calls.map(call => call[3])).toEqual(["in-flight", "in-flight", "later"]);
+  expect(api.patchWord.mock.calls.map(call => call[1])).toEqual([true, false]);
+  expect(api.patchWord.mock.invocationCallOrder[1]).toBeLessThan(api.reviewWord.mock.invocationCallOrder[2]);
+  expect(useWords.getState().words).toEqual([later]);
+});
+
+it.each(["owner switch", "deletion"])("cancels mastery on %s during review recovery", async change => {
+  const recovering = deferred<Word>();
+  api.reviewWord.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(recovering.promise);
+  useWords.setState({ words: [dueWord] });
+  await expect(useWords.getState().review(dueWord, false, "abandoned-miss", "due", "missed")).rejects.toThrow("offline");
+  useWords.getState().toggleMaster(dueWord);
+  if (change === "owner switch") {
+    setToken(`test.${btoa(JSON.stringify({ sub: "8", ver: "other" }))}.signature`);
+    useWords.getState().reset();
+    useWords.setState({ words: [dueWord] });
+  } else {
+    useWords.getState().remove(dueWord);
+  }
+  recovering.resolve(missed);
+  await flush();
+  expect(api.patchWord).not.toHaveBeenCalled();
+  expect(useWords.getState().words).toEqual(change === "owner switch" ? [dueWord] : []);
+});
+
+it.each([true, false])("restores the last confirmed schedule when deletion during mastery fails (review saved: %s)", async saved => {
+  const recovering = deferred<Word>();
+  api.reviewWord.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(recovering.promise);
+  api.deleteWord.mockRejectedValueOnce(new Error("could not delete"));
+  api.patchWordTopic.mockResolvedValueOnce({ ...dueWord, topic: "寒暄" });
+  useWords.setState({ words: [dueWord] });
+  await expect(useWords.getState().review(dueWord, false, "removed-miss", "due", "missed")).rejects.toThrow("offline");
+  useWords.getState().toggleMaster(dueWord);
+  await useWords.getState().setTopic(dueWord, "寒暄");
+  useWords.getState().remove(dueWord);
+  if (saved) recovering.resolve(missed);
+  else recovering.reject(new Error("offline"));
+  await flush();
+  expect(api.patchWord).not.toHaveBeenCalled();
+  expect(useWords.getState().words).toEqual([{ ...(saved ? missed : dueWord), topic: "寒暄" }]);
+});
+
 it("keeps newer optimistic mastery visible and rolls back to the review result on failure", async () => {
   const reviewed = deferred<Word>();
   const firstToggle = deferred<Word>();

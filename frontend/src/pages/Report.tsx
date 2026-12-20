@@ -14,6 +14,7 @@ import { ProgressBar } from "../components/ui/ProgressBar";
 import { Button } from "../components/ui/Button";
 import { InteractiveEnglishText } from "../components/dictionary/InteractiveEnglishText";
 import { DictionarySceneContext } from "../components/dictionary/DictionaryContext";
+import { useWordLookup } from "../hooks/useWordLookup";
 import { savedExpressions, sceneWordOrigin } from "../lib/wordOrigin";
 import { usedExpression } from "../lib/sceneExpression";
 import { isDeletedPractice, recordCreationQuery } from "../lib/practiceRecordStatus";
@@ -22,7 +23,7 @@ import { useCustomScene } from "../store/custom";
 import { getSession, postFeedback, type FeedbackResponse, type SessionDetail } from "../lib/api";
 import { useAuth } from "../store/auth";
 import { useWords } from "../store/words";
-import { persistSessionOnce, unscoredSession } from "../lib/sessionSave";
+import { checkpointGuestSession, persistSessionOnce, unscoredSession } from "../lib/sessionSave";
 import { forgetReport, latestReport, pendingReport, rememberReport, settleReport } from "../lib/reportDraft";
 import { getAuthGeneration } from "../lib/authToken";
 import { getScenario } from "../data/scenarios";
@@ -149,10 +150,10 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
   const savedRecordHref = savedRecord?.id && savedRecord.createdAt
     ? `/session/${savedRecord.id}${recordCreationQuery(savedRecord.createdAt)}` : null;
   const [attempt, setAttempt] = useState(0);
-  // phrase index -> saved word id, so the chip can toggle collect / un-collect.
+  const phraseTexts = useMemo(() => feedback?.phrases.map(phrase => phrase.text) ?? [], [feedback?.phrases]);
+  const lookup = useWordLookup(phraseTexts);
   const words = useWords((s) => s.words);
   const savedPhrases = useMemo(() => savedExpressions(words, scenarioId), [words, scenarioId]);
-  const ensureWords = useWords((s) => s.ensureLoaded);
   const collect = useWords((s) => s.collect);
   const removeWord = useWords((s) => s.remove);
   const reqId = useRef(0);
@@ -168,10 +169,6 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
       throw error;
     }
   }
-
-  useEffect(() => {
-    ensureWords();
-  }, [ensureWords]);
 
   useEffect(() => {
     if (storedReport || !hasSession || !scenarioId || generation !== getAuthGeneration()) return;
@@ -200,6 +197,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
     };
     setLoading(true);
     setError(null);
+    if (!storedDetail && practiceId && !checkpointGuestSession(scenarioId, messages, marked, practiceId, generation, customScene)) return;
     postFeedback(
       scenarioId,
       messages,
@@ -383,6 +381,9 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                 <h2 className="font-display text-lg font-semibold text-ink">
                   好用表达 · Phrases
                 </h2>
+                {lookup.failed && <p role="alert" className="mt-3 text-sm text-muted print:hidden">
+                  收藏状态暂时无法读取。 <button type="button" className="ui-link" onClick={lookup.retry}>重试读取收藏</button>
+                </p>}
                 {feedback.phrases.length === 0 ? (
                   <p className="mt-3 text-sm text-muted">
                     继续积累地道表达吧！
@@ -390,7 +391,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                 ) : (
                   <ul className="mt-4 space-y-2.5">
                     {feedback.phrases.map((p, i) => {
-                      const existing = savedPhrases.get(p.text);
+                      const existing = lookup.ready ? savedPhrases.get(p.text) : undefined;
                       return (
                         <li
                           key={i}
@@ -404,11 +405,12 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                             <Link className="ui-link text-xs print:hidden" to="/words">在生词本管理</Link>
                           ) : <button
                             type="button"
+                            disabled={!lookup.ready}
                             title={
                               existing ? "再次点击取消收藏" : "收藏到生词本"
                             }
                             onClick={() => {
-                              if (generation !== getAuthGeneration()) return;
+                              if (!lookup.ready || generation !== getAuthGeneration()) return;
                               if (existing) {
                                 removeWord(existing);
                                 return;
@@ -422,7 +424,7 @@ function ReportContent({session, storedReport, storedDetail}: {session: ReportSe
                             }}
                             className="text-[0.66rem] font-bold uppercase tracking-wide text-coral-deep print:hidden"
                           >
-                            {existing ? "已收藏 ✓" : "+ 收藏"}
+                            {!lookup.ready ? (lookup.failed ? "收藏状态未知" : "正在读取收藏…") : existing ? "已收藏 ✓" : "+ 收藏"}
                           </button>}
                         </li>
                       );

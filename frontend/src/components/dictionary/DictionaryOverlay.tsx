@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import type { DictionaryEntry } from "../../lib/api";
+import { useWordLookup } from "../../hooks/useWordLookup";
 import { copyText } from "../../lib/clipboard";
 import { getDictionaryEntry } from "../../lib/dictionary";
 import { speakText } from "../../lib/speech";
@@ -30,7 +31,9 @@ export function DictionaryOverlay({
   const [copied, setCopied] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const panelRef = useRef<HTMLDivElement>(null);
-  const words = useWords((value) => value.words);
+  const query = state.status === "ready" && state.request === request ? state.entry.query : "";
+  const lookup = useWordLookup(query, true);
+  const collected = useWords(s => !!query && s.words.some(word => word.text.toLocaleLowerCase() === query.toLocaleLowerCase()));
   const collect = useWords((value) => value.collect);
 
   useEffect(() => {
@@ -80,13 +83,6 @@ export function DictionaryOverlay({
     12,
     Math.min(window.innerHeight - 420, activeRequest.rect.bottom + 10),
   );
-  const collected =
-    state.status === "ready" &&
-    words.some(
-      (word) =>
-        word.text.toLocaleLowerCase() ===
-        state.entry.query.toLocaleLowerCase(),
-    );
 
   function close() {
     onClose();
@@ -199,9 +195,11 @@ export function DictionaryOverlay({
                 )}
                 {copied ? "已复制" : "复制"}
               </button>
-              <button
+              {lookup.failed ? <button type="button" onClick={lookup.retry} className="ui-link text-sm">
+                重试读取收藏
+              </button> : <button
                 type="button"
-                disabled={collected}
+                disabled={!lookup.ready || collected}
                 onClick={() =>
                   collect({
                     ...activeRequest.origin,
@@ -221,8 +219,8 @@ export function DictionaryOverlay({
                 ) : (
                   <Plus className="h-4 w-4" />
                 )}
-                {collected ? "已收藏" : "加入生词本"}
-              </button>
+                {!lookup.ready ? "正在读取收藏…" : collected ? "已收藏" : "加入生词本"}
+              </button>}
             </div>
           </>
         )}

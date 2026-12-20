@@ -1,18 +1,29 @@
 import { getScenario } from "../data/scenarios";
 import type { CustomScene } from "./api";
 import { getAuthGeneration, subscribeAuthGeneration } from "./authToken";
-import { clearConversationDraft, conversationPrefix, conversationScope, readConversationDraft } from "./conversationDraft";
+import { clearConversationDraft, conversationPrefix, conversationScope, readConversationDraft, settleSubmittedDraft } from "./conversationDraft";
 import { draftEntries, draftKey, practiceDraftOwner } from "./practiceDraft";
+import { persistSessionOnce, unscoredSession } from "./sessionSave";
+import { isDeletedPractice } from "./practiceRecordStatus";
 
 /** A refreshed /report/:practiceId has no scene in the URL. Only explicitly
  * submitted snapshots may restart scoring, never paused or unsent work. */
 export function pendingReport(practiceId: string) {
   const owner = practiceDraftOwner();
   if (!owner || !practiceId || practiceId.length > 64) return null;
+  for (const { draft, scenarioId, custom } of submittedConversations(owner, practiceId)) {
+    if (draft.submitted === "report") return { practiceId, scenarioId, messages: draft.messages,
+      markedCorrections: draft.marked, custom, practiceExpression: draft.practiceExpression };
+  }
+  return null;
+}
+
+function* submittedConversations(owner: string, onlyId?: string) {
   for (const [key, raw] of draftEntries(conversationPrefix(owner))) {
     try {
       const row = JSON.parse(raw);
-      if (row?.practiceId !== practiceId || row.submitted !== "report") continue;
+      const practiceId = row?.practiceId;
+      if (typeof practiceId !== "string" || (onlyId && practiceId !== onlyId) || !row.submitted) continue;
       const [savedOwner, scenarioId, custom] = JSON.parse(row.identity) as [string, string, CustomScene | null];
       if (savedOwner !== owner || typeof scenarioId !== "string") continue;
       if (scenarioId === "custom") {
@@ -22,12 +33,29 @@ export function pendingReport(practiceId: string) {
       const scope = conversationScope(scenarioId, custom);
       if (!scope || draftKey(scope.key, practiceId) !== key) continue;
       const draft = readConversationDraft(scope, practiceId);
-      if (draft?.practiceId !== practiceId || draft.submitted !== "report") continue;
-      return { practiceId, scenarioId, messages: draft.messages, markedCorrections: draft.marked,
-        custom, practiceExpression: draft.practiceExpression };
+      if (draft?.submitted) yield { draft, scenarioId, custom, scope };
     } catch { /* Damaged browser data cannot authorize a report request. */ }
   }
-  return null;
+}
+
+/** A reload can leave a submission without a pending HTTP request. Save under
+ * the original guest before registration. Do not move editable drafts or text. */
+export async function flushGuestConversations(guestId: string, generation: number) {
+  const owner = "guest:" + guestId;
+  const confirmed = new Map<string, () => void>();
+  if (practiceDraftOwner() === owner) {
+    for (const { draft, scenarioId, custom, scope } of submittedConversations(owner)) {
+      if (generation !== getAuthGeneration() || practiceDraftOwner() !== owner) break;
+      try {
+        await persistSessionOnce(scenarioId, draft.messages, unscoredSession(draft.marked), draft.practiceId, generation, custom);
+        confirmed.set(draft.practiceId, () => settleSubmittedDraft(scope, draft.practiceId));
+      } catch (error) {
+        if (!isDeletedPractice(error)) throw error;
+        clearConversationDraft(scope, draft.practiceId);
+      }
+    }
+  }
+  return confirmed;
 }
 
 // Only the latest report in this tab needs a route back to its saved record.

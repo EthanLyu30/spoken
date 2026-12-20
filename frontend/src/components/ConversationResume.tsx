@@ -11,7 +11,7 @@ import {
 import { includeMarkedCorrections } from "../lib/practiceCorrections";
 import { continueEditable } from "../lib/practiceDraft";
 import { forgetReport } from "../lib/reportDraft";
-import { persistSessionOnce, unscoredSession } from "../lib/sessionSave";
+import { checkpointGuestSession, persistSessionOnce, unscoredSession } from "../lib/sessionSave";
 import { useSession } from "../store/session";
 import { Buddy } from "./Buddy";
 
@@ -67,6 +67,7 @@ export function ConversationResume({ id, custom, children }: {
       navigate(`/report/${current.practiceId}`);
       return;
     } else if (current.submitted) {
+      if (!checkpointGuestSession(id, current.messages, current.marked, current.practiceId, generation, custom)) return;
       const previous = postFeedback(id, current.messages, undefined, custom ?? undefined)
         .then(result => includeMarkedCorrections(result, current.marked), () => unscoredSession(current.marked))
         .then(feedback => persistSessionOnce(id, current.messages, feedback, current.practiceId, generation, custom));
@@ -92,7 +93,7 @@ export function ConversationResume({ id, custom, children }: {
           <div>
             <p className="eyebrow">{custom?.title_zh ?? getScenario(id)?.titleZh}</p>
             <h1 className="mt-2 text-xl font-bold">
-              {saving ? "正在保存上次练习…" : draft.submitted ? "上次练习还没保存" : turns ? "继续上次的对话？" : "还有一句没发出"}
+              {saving ? "正在保存上次练习…" : draft.submitted ? "上次练习尚未确认完成" : turns ? "继续上次的对话？" : "还有一句没发出"}
             </h1>
           </div>
         </div>
@@ -101,6 +102,7 @@ export function ConversationResume({ id, custom, children }: {
             {turns ? `你已回答 ${turns} 次。` : ""}
             {draft.submitted === "report" ? "可以继续生成小结并保存练习。"
               : draft.submitted ? "重试保存后就能开始新的对话。" : "此浏览器保留了文字内容。继续练习不会自动开启麦克风。"}
+            {draft.submitted && "放弃只会清除本机草稿，已保存的记录会保留。"}
           </p>
           <div className="flex flex-wrap items-center gap-3">
             <button type="button" className="ui-button" onClick={() => choose(false)}>

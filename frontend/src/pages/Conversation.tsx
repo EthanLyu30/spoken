@@ -41,7 +41,7 @@ import {
   type UserTurnMeta,
   type UserTurnMetaMap,
 } from "../lib/conversationTurns";
-import { createPracticeId, persistSessionOnce, unscoredSession } from "../lib/sessionSave";
+import { checkpointGuestSession, createPracticeId, persistSessionOnce, unscoredSession } from "../lib/sessionSave";
 import { correctionDrills, correctionKey, includeMarkedCorrections, isCorrectionCategory } from "../lib/practiceCorrections";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
 import { playCafeChime, useRewardEquipped } from "../lib/rewards";
@@ -282,12 +282,14 @@ function ConversationSession({ scope, restored, customScene }: {
       return;
     }
     // Keep an immutable report handoff until the server confirms this receipt.
+    const transcript = transcriptForSave();
     saveConversationDraft(scope, {
-      practiceId: practiceIdRef.current, messages: transcriptForSave(), marked: marksRef.current,
+      practiceId: practiceIdRef.current, messages: transcript, marked: marksRef.current,
       input: "", inputMode: composer.current.inputMode, practiceExpression, submitted: "report",
     });
+    if (!checkpointGuestSession(id, transcript, marksRef.current, practiceIdRef.current, generation, customScene)) return;
     if (chime && !muted && messages.some(message => message.role === "user")) void playCafeChime();
-    setSession(id, transcriptForSave(), practiceIdRef.current, marksRef.current, customScene, practiceExpression);
+    setSession(id, transcript, practiceIdRef.current, marksRef.current, customScene, practiceExpression);
     navigate(`/report/${practiceIdRef.current}`);
   }
 
@@ -406,6 +408,7 @@ function ConversationSession({ scope, restored, customScene }: {
         const msgs = transcriptForSave();
         if (msgs.some((m) => m.role === "user")) {
           const custom = isCustom ? (customScene ?? undefined) : undefined;
+          if (!checkpointGuestSession(id, msgs, marksRef.current, practiceId, generation, custom)) return;
           const grade = postFeedback(id, msgs, undefined, custom).catch(() => undefined);
           const request = Promise.all([grade, ...pendingFavorites]).then(([feedback]) => {
             if (generation !== getAuthGeneration()) return;
@@ -825,8 +828,10 @@ function ConversationSession({ scope, restored, customScene }: {
           callQueueRef.current = null;
           speakingRef.current?.stop();
         },
-        onError: (msg) => {
-          if (isCurrent() && attempt === callAttemptRef.current) setError(msg);
+        onError: (msg, status) => {
+          if (!isCurrent() || attempt !== callAttemptRef.current) return;
+          if (status === "ended") endCall();
+          setError(msg);
         },
       }, attempt.signal);
       if (!isCurrent() || attempt !== callAttemptRef.current) {
@@ -838,6 +843,8 @@ function ConversationSession({ scope, restored, customScene }: {
     } catch {
       if (isCurrent() && attempt === callAttemptRef.current) {
         callAttemptRef.current = null;
+        setCallPhase(null);
+        setLiveCaption("");
         setError("无法开始通话，请允许麦克风权限，或用打字 / 点击录音。");
       }
     } finally {
@@ -891,6 +898,7 @@ function ConversationSession({ scope, restored, customScene }: {
         const pendingDraft = readConversationDraft(scope, practiceIdRef.current);
         if (pendingDraft?.submitted === "background") {
           saveConversationDraft(scope, { ...pendingDraft, marked: marksRef.current });
+          if (id) checkpointGuestSession(id, pendingDraft.messages, marksRef.current, pendingDraft.practiceId, generation, customScene);
         }
       }
     }, () => undefined).finally(() => { pending.delete(write); });
@@ -920,6 +928,7 @@ function ConversationSession({ scope, restored, customScene }: {
               : "listening";
 
   const stageStatus = callPhase ? {
+    reconnecting: "麦克风已断开，正在重连…",
     speaking: "Pip 在说…",
     thinking: "Pip 正在想…",
     listening: "在听你说…（说完停顿一下我就接话）",
@@ -1137,7 +1146,7 @@ function ConversationSession({ scope, restored, customScene }: {
                     ? "开口说英文，说完停顿一下我就接话"
                     : callPhase === "thinking"
                       ? "Pip 正在思考…"
-                      : "Pip 正在说…"}
+                      : callPhase === "reconnecting" ? "连接恢复后，请再说一遍刚才的话" : "Pip 正在说…"}
                 </p>
               </div>
             ) : (

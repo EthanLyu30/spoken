@@ -10,7 +10,7 @@ import { isDeletedPractice } from "./practiceRecordStatus";
 
 type Assessment = Pick<SaveSessionPayload, "overall" | "summary" | "tip" | "scores" | "corrections">;
 type SavedAssessment = Assessment & {id?: number; createdAt?: string};
-type Receipt = { scored: boolean; assessment?: SavedAssessment; deleted?: boolean };
+type Receipt = { scored: boolean; assessment?: SavedAssessment; deleted?: boolean; needsConfirmation?: boolean };
 const saved = new Map<string, Receipt>();
 const pending = new Map<string, { scored: boolean; corrections?: Correction[]; request: Promise<SavedAssessment | undefined> }>();
 const deletedError = () => Object.assign(new Error("这条练习记录已删除。"), { code: "practice_record_deleted" });
@@ -55,6 +55,22 @@ export function unscoredSession(corrections: Correction[]): Assessment {
   return { overall: null, summary: "", tip: "", scores: [], corrections };
 }
 
+// Registration can move the guest history before AI feedback is ready. Start
+// the owner-tracked write synchronously. The submitted draft remains retryable
+// on failure; regular scoring upgrades the same receipt. Pauses never call this.
+export function checkpointGuestSession(
+  scenarioId: string, messages: ChatMessage[], marked: Correction[], practiceId: string,
+  generation: number, custom?: CustomScene | null,
+) {
+  if (!getToken() && practiceId && messages.some(message => message.role === "user")) {
+    void persistSessionOnce(scenarioId, messages, unscoredSession(marked), practiceId, generation, custom)
+      .catch(() => { /* The final write and the registration preflight both retry this ID. */ });
+  }
+  // Reading the client ID above can discover a change in another tab. Do
+  // not start grading or repopulate the new owner's session after that.
+  return generation === getAuthGeneration();
+}
+
 export function createPracticeId(): string {
   return typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -76,7 +92,7 @@ export async function persistSessionOnce(
   const scored = feedback.overall !== null;
   const retained = saved.get(sig);
   if (retained?.deleted) throw deletedError();
-  if (retained && (retained.scored || !scored) && !newFavorites(feedback.corrections, retained.assessment?.corrections).length) {
+  if (retained && !retained.needsConfirmation && (retained.scored || !scored) && !newFavorites(feedback.corrections, retained.assessment?.corrections).length) {
     return retained.assessment;
   }
   const existing = pending.get(sig);
@@ -112,6 +128,11 @@ export async function persistSessionOnce(
   }, error => {
     const deleted = isDeletedPractice(error);
     if (deleted && generation === getAuthGeneration()) remember(sig, {scored: false, deleted});
+    else if (retained && generation === getAuthGeneration() && saved.get(sig) === retained) {
+      // The upgrade may have reached the server. The next registration or
+      // retry needs a canonical response rather than the cached checkpoint.
+      retained.needsConfirmation = true;
+    }
     throw error;
   }).finally(() => { if (pending.get(sig)?.request === request) pending.delete(sig); });
   pending.set(sig, { scored, corrections: feedback.corrections, request });

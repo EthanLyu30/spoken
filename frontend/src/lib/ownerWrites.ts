@@ -6,7 +6,7 @@ import { withTimeout } from "./requestTimeout";
 import { deviceTimezone } from "./learningDay";
 import { BASE_URL, DEFAULT_TIMEOUT, requestError, wordLearningHeader } from "./httpCommon";
 
-export const pendingWrites = new Map<Promise<void>, { error: unknown | null }>();
+export const pendingWrites = new Map<Promise<void>, { error: unknown | null; receipt?: string }>();
 subscribeAuthGeneration(() => pendingWrites.clear());
 const OWNER_TRANSITION_KEY = "spoken-owner-transition";
 const OWNER_OUTCOME_KEY = "spoken-owner-transition-outcome";
@@ -31,10 +31,11 @@ type OwnerTransition = {
   guestId: string;
   startedAt: number;
   queueWrites: boolean;
+  sessionReceipts?: string[];
   outcome: Promise<OwnerTransitionOutcome>;
   settle: (outcome: OwnerTransitionOutcome) => void;
 };
-type TransitionDescriptor = Pick<OwnerTransition, "id" | "guestId" | "startedAt" | "queueWrites">;
+type TransitionDescriptor = Pick<OwnerTransition, "id" | "guestId" | "startedAt" | "queueWrites" | "sessionReceipts">;
 type StoredOwnerWrite = {
   id: string;
   transitionId: string;
@@ -78,14 +79,16 @@ function transitionDescriptor(): TransitionDescriptor | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<TransitionDescriptor>;
     if (typeof parsed.id !== "string" || typeof parsed.guestId !== "string" || typeof parsed.startedAt !== "number") return null;
-    return { id: parsed.id, guestId: parsed.guestId, startedAt: parsed.startedAt, queueWrites: parsed.queueWrites !== false };
+    const sessionReceipts = Array.isArray(parsed.sessionReceipts)
+      ? parsed.sessionReceipts.filter(key => typeof key === "string") : undefined;
+    return { id: parsed.id, guestId: parsed.guestId, startedAt: parsed.startedAt, queueWrites: parsed.queueWrites !== false, sessionReceipts };
   } catch {
     return null;
   }
 }
 
-function publishTransitionDescriptor({ id, guestId, startedAt, queueWrites }: TransitionDescriptor): void {
-  try { localStorage.setItem(OWNER_TRANSITION_KEY, JSON.stringify({ id, guestId, startedAt, queueWrites })); }
+function publishTransitionDescriptor({ id, guestId, startedAt, queueWrites, sessionReceipts }: TransitionDescriptor): void {
+  try { localStorage.setItem(OWNER_TRANSITION_KEY, JSON.stringify({ id, guestId, startedAt, queueWrites, sessionReceipts })); }
   catch { /* the in-memory transition still protects this tab */ }
 }
 
@@ -355,11 +358,13 @@ function discardStaleTransition(): void {
   if (descriptor && Date.now() - descriptor.startedAt > 60_000) clearTransitionDescriptor();
 }
 
-export function currentTransition(): { id: string; guestId: string; outcome: Promise<OwnerTransitionOutcome> } | null {
-  if (localTransition) return localTransition.queueWrites ? localTransition : null;
+export function currentTransition(receipt?: string): { id: string; guestId: string; outcome: Promise<OwnerTransitionOutcome> } | null {
+  const matches = (transition: TransitionDescriptor) =>
+    transition.queueWrites || (receipt && transition.sessionReceipts?.includes(receipt));
+  if (localTransition) return matches(localTransition) ? localTransition : null;
   discardStaleTransition();
   const descriptor = transitionDescriptor();
-  if (!descriptor?.queueWrites) return null;
+  if (!descriptor || !matches(descriptor)) return null;
   const outcome = waitExternalOutcome(descriptor.id);
   return { id: descriptor.id, guestId: descriptor.guestId, outcome };
 }
@@ -382,13 +387,16 @@ export function beginOwnerTransition(queueWrites = true): { id: string; guestId:
   return { id, guestId };
 }
 
-export function enableOwnerWriteQueue(transitionId: string): void {
+export function enableOwnerWriteQueue(transitionId: string, sessionIds?: string[]): void {
   const active = localTransition;
   const stored = transitionDescriptor();
   if (active?.id !== transitionId || (stored && stored.id !== transitionId)) {
     throw new OwnerTransitionError("注册操作已变化，请重试");
   }
-  active.queueWrites = true;
+  // Without a claim ticket, hold only upgrades to confirmed guest sessions.
+  // The original row can already be migrated while /register is in flight.
+  active.queueWrites = sessionIds === undefined;
+  active.sessionReceipts = sessionIds?.map(id => "/api/sessions:" + id);
   publishTransitionDescriptor(active);
 }
 
@@ -583,16 +591,21 @@ export function isOwnerWrite(path: string, init?: RequestInit): boolean {
 // Optional study aids can be abandoned when a card closes. They never
 // represent a user's unsaved change that registration needs to wait for.
 export function isWordPreparation(path: string): boolean {
-  return /^\/api\/words\/\d+\/(translation|translation-prompt|definition)$/.test(path);
+  return /^\/api\/words\/(?:query|lookup|study|\d+\/(?:translation|translation-prompt|definition))$/.test(path);
+}
+
+export function historyReceipt(path: string, init?: RequestInit): string | undefined {
+  if (init?.method !== "POST" || typeof init.body !== "string" ||
+      (path !== "/api/sessions" && path !== "/api/practice" && !/^\/api\/words\/\d+\/review$/.test(path))) return;
+  try {
+    const body = JSON.parse(init.body);
+    const key = path === "/api/sessions" ? body?.client_session_id : body?.client_request_id;
+    return typeof key === "string" && key ? path + ":" + key : undefined;
+  } catch { return undefined; }
 }
 
 export function bindsHistoryIdentity(path: string, init?: RequestInit): boolean {
-  if (init?.method === "DELETE" && /^\/api\/(sessions|practice)\/\d+\?/.test(path)) return true;
-  if (init?.method !== "POST" || (path !== "/api/sessions" && path !== "/api/practice") || typeof init.body !== "string") return false;
-  try {
-    const body = JSON.parse(init.body);
-    return Boolean(body?.client_session_id || body?.client_request_id);
-  } catch { return false; }
+  return (init?.method === "DELETE" && /^\/api\/(sessions|practice)\/\d+\?/.test(path)) || !!historyReceipt(path, init);
 }
 
 /**
@@ -604,7 +617,7 @@ export async function flushPendingWrites(): Promise<void> {
   while (pendingWrites.size > 0) {
     const entries = [...pendingWrites.entries()];
     await Promise.all(entries.map(([settled]) => settled));
-    const failed = entries.filter(([, result]) => result.error !== null);
+    const failed = entries.filter(([key, result]) => pendingWrites.has(key) && result.error !== null);
     if (failed.length > 0) {
       for (const [settled] of failed) pendingWrites.delete(settled);
       throw failed[0][1].error;

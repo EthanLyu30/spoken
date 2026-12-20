@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   getPractice: vi.fn().mockResolvedValue([]),
   getSessions: vi.fn().mockResolvedValue([]),
   getStats: vi.fn().mockResolvedValue(null),
+  getWords: vi.fn().mockResolvedValue([]),
   speakText: vi.fn(),
 }));
 vi.mock("../lib/api", async (load) => ({
@@ -19,6 +20,8 @@ vi.mock("../lib/speech", () => ({
   speakText: mocks.speakText,
 }));
 import Profile from "./Profile";
+import { BuddyHero } from "../components/BuddyHero";
+import { useWords } from "../store/words";
 
 it("does not claim practice history is empty while its request is still pending",async()=>{
   mocks.getPractice.mockReturnValueOnce(new Promise(()=>{}));
@@ -115,4 +118,30 @@ it("uses lifetime badge keys even when recent lists are empty", async () => {
   mocks.getStats.mockResolvedValueOnce({earned_badges:["pronunciation_90"], total_sessions:0});
   render(<MemoryRouter><Profile/></MemoryRouter>);
   expect(await screen.findByText("1/12")).toBeVisible();
+});
+
+it("uses the profile's word total without fetching the library", async () => {
+  useWords.getState().reset();
+  mocks.getWords.mockClear();
+  mocks.getStats.mockResolvedValueOnce({ words_count: 341 });
+  render(<MemoryRouter><Profile /></MemoryRouter>);
+  expect(await screen.findByText("341")).toBeVisible();
+  expect(mocks.getWords).not.toHaveBeenCalled();
+});
+
+it("uses separate totals for all profile entries and the hero's words and phrases", async () => {
+  useWords.getState().reset();
+  mocks.getStats.mockResolvedValueOnce({ words_count: 415 }).mockResolvedValueOnce({ total_sessions: 84 });
+  mocks.getWords.mockResolvedValueOnce({
+    items: [{ id: 12, text: "latte", kind: "word", meaning: "拿铁", scenario_id: "cafe",
+      created_at: "2026-12-10", mastered: false, example: "" }],
+    total: 415, word_count: 312, after: { stamp: "2026-12-10", id: 12 },
+  });
+  await useWords.getState().refresh();
+  const hero = render(<MemoryRouter><BuddyHero greeting="Good morning" /></MemoryRouter>);
+  expect(await screen.findByText("312")).toBeVisible();
+  hero.unmount();
+  render(<MemoryRouter><Profile /></MemoryRouter>);
+  expect(await screen.findByText("84")).toBeVisible();
+  expect(screen.getByText("415")).toBeVisible();
 });

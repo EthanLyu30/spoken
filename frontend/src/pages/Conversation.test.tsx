@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { TurnCorrectionCardProps } from "../components/TurnCorrectionCard";
-const mocks = vi.hoisted(() => ({ postChat: vi.fn(), postAsr: vi.fn(), streamChat: vi.fn(), speakText: vi.fn(), prepareSpeech: vi.fn(), createSpeechQueue: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), startVoiceCall: vi.fn(), startRecording: vi.fn(), openAsrStream: vi.fn(), postTurnCorrection: vi.fn(), postHint: vi.fn(), request: vi.fn(), getWords: vi.fn(), postWord: vi.fn(), showCorrectionCards: false }));
+const mocks = vi.hoisted(() => ({ postChat: vi.fn(), postAsr: vi.fn(), streamChat: vi.fn(), speakText: vi.fn(), prepareSpeech: vi.fn(), createSpeechQueue: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), startVoiceCall: vi.fn(), startRecording: vi.fn(), openAsrStream: vi.fn(), postTurnCorrection: vi.fn(), postHint: vi.fn(), request: vi.fn(), getWords: vi.fn(), lookupWords: vi.fn(), postWord: vi.fn(), showCorrectionCards: false }));
 vi.mock("../lib/api", () => ({ ...mocks }));
 vi.mock("../lib/call", () => ({ startVoiceCall: mocks.startVoiceCall }));
 vi.mock("../lib/recorder", () => ({ startRecording: mocks.startRecording }));
@@ -46,6 +46,7 @@ beforeEach(() => {
   useVoice.setState({ engine: "browser" });
   useWords.getState().reset();
   mocks.getWords.mockResolvedValue([]);
+  mocks.lookupWords.mockResolvedValue([]);
   mocks.showCorrectionCards = false;
   Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   mocks.prepareSpeech.mockImplementation(() => ({ dispose: vi.fn(), consume: vi.fn() }));
@@ -171,11 +172,16 @@ it("keeps unsent text after automatic saving without replaying an already-counte
   expect(await screen.findByRole("textbox")).toHaveValue("My next line.");
   expect(screen.queryByText("Already sent.")).not.toBeInTheDocument();
   next.unmount();
-  expect(mocks.postSession).toHaveBeenCalledOnce();
+  const writes = mocks.postSession.mock.calls.map(([body]) => body);
+  expect(writes.map(body => body.overall)).toEqual([null, 80]);
+  expect(writes[1].client_session_id).toBe(writes[0].client_session_id);
+  expect(writes[1].messages).toEqual(writes[0].messages);
+  expect(JSON.stringify(writes)).not.toContain("My next line.");
 });
 
 it("retries a lost background save with the same transcript and ID before starting fresh", async () => {
-  mocks.postSession.mockRejectedValueOnce(new Error("response lost"));
+  // Both the guest checkpoint and subsequent score lose their response.
+  mocks.postSession.mockRejectedValueOnce(new Error("response lost")).mockRejectedValueOnce(new Error("offline"));
   mocks.streamChat.mockResolvedValueOnce("Coffee is ready.");
   const first = await openCafe();
   fireEvent.click(button("文字练习"));
@@ -183,21 +189,24 @@ it("retries a lost background save with the same transcript and ID before starti
   fireEvent.click(button("发送"));
   await screen.findByText("Coffee is ready.");
   first.unmount();
-  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledOnce());
+  await waitFor(() => expect(mocks.postSession).toHaveBeenCalledTimes(2));
   const second = practicePage();
   expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
   const retry = await screen.findByRole("button", { name: "重试保存" });
   act(() => { retry.click(); retry.click(); });
   expect(await screen.findByText("Hello")).toBeVisible();
   expect(screen.queryByText("One coffee.")).not.toBeInTheDocument();
-  expect(mocks.postSession).toHaveBeenCalledTimes(2);
-  expect(mocks.postSession.mock.calls[1]).toEqual(mocks.postSession.mock.calls[0]);
+  expect(mocks.postSession.mock.calls.map(([body]) => body.overall)).toEqual([null, 80, null, 80]);
+  expect(mocks.postSession.mock.calls[2]).toEqual(mocks.postSession.mock.calls[0]);
+  expect(mocks.postSession.mock.calls[3]).toEqual(mocks.postSession.mock.calls[1]);
+  expect(new Set(mocks.postSession.mock.calls.map(([body]) => body.client_session_id)).size).toBe(1);
   expect(mocks.postFeedback).toHaveBeenCalledTimes(2);
   second.unmount();
   expect(Object.keys(localStorage).some(key => key.startsWith("spoken-conversation-v1:"))).toBe(false);
 });
 
 it("recovers a failed background submission alongside a parallel editable draft", async () => {
+  setToken("header." + btoa(JSON.stringify({ sub: "42", ver: "parallel" })) + ".signature");
   mocks.postSession.mockRejectedValueOnce(new Error("offline"));
   mocks.streamChat.mockResolvedValueOnce("On its way.");
   const first = await openCafe();
@@ -235,6 +244,34 @@ it("keeps a confirmed hands-free reply after resuming an unanswered turn and get
   fireEvent.click(button("结束通话"));
   expect(screen.getByText("With pleasure.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "重试回复" })).not.toBeInTheDocument();
+});
+
+it("restores input controls if startup fails while the microphone is reconnecting", async () => {
+  mocks.startVoiceCall.mockImplementationOnce(async (call: CallCallbacks) => {
+    call.onPhase("reconnecting");
+    throw new Error("first microphone lost during startup");
+  });
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  expect(screen.queryByText(/正在重连/)).not.toBeInTheDocument();
+  expect(button("开始语音对话")).toBeEnabled();
+  expect(button("文字练习")).toBeEnabled();
+});
+
+it("clears a transient microphone reconnect notice when listening resumes but preserves a failed turn", async () => {
+  await openCafe();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  const call = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  act(() => call.onPhase("reconnecting"));
+  expect(screen.getByText(/正在重连/)).toBeInTheDocument();
+  act(() => call.onPhase("listening"));
+  expect(screen.queryByText(/正在重连/)).not.toBeInTheDocument();
+  act(() => { call.onError("这句没有识别出文字，请再说一次。"); call.onPhase("listening"); });
+  expect(screen.getByText(/这句没有识别出文字/)).toBeInTheDocument();
+  act(() => call.onError("麦克风重连失败，请切回打字，或重新开始通话。", "ended"));
+  expect(button("开始语音对话")).toBeEnabled();
+  expect(button("文字练习")).toBeEnabled();
+  expect(screen.getByText(/麦克风重连失败/)).toBeVisible();
 });
 
 it("offers only complete turns after pausing during an interrupted reply", async () => {

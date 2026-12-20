@@ -10,8 +10,12 @@ const dateLabel = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-
 
 export function ReviewDue({ word }: { word: Word }) {
   if (!word.mastered && isLearningWord(word)) return <p className="wordbag-due">待学习 · 确认熟悉后安排复习</p>;
-  const due = reviewDueAt(word.due_at);
-  const label = word.mastered ? "已掌握" : !due || due.getTime() <= Date.now() ? "现在可练" : dateLabel.format(due);
+  return <NextReview dueAt={word.due_at} mastered={word.mastered} />;
+}
+
+export function NextReview({ dueAt, mastered }: { dueAt?: string | null; mastered?: boolean }) {
+  const due = reviewDueAt(dueAt);
+  const label = mastered ? "已掌握" : !due || due.getTime() <= Date.now() ? "现在可练" : dateLabel.format(due);
   return <p className="wordbag-due">下次复习 · {label}</p>;
 }
 

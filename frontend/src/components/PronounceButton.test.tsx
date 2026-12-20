@@ -1,13 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PronounceButton } from "./PronounceButton";
-import { setToken } from "../lib/authToken";
+import { clearToken, setToken } from "../lib/authToken";
 import { startRecording } from "../lib/recorder";
 import * as api from "../lib/api";
 
 vi.mock("../lib/recorder", () => ({ startRecording: vi.fn() }));
 const pcm = new Int16Array([1, -1]).buffer;
 const score = { overall: 91, accuracy: 92, fluency: 93, integrity: 94, standard: 95, words: [] };
+const ownerToken = (ver: string) => "header." + btoa(JSON.stringify({ sub: "91", ver })) + ".signature";
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(r => { resolve = r; });
@@ -173,6 +174,37 @@ it("keeps pronunciation feedback and retries a lost save without recording or sc
   expect(startRecording).toHaveBeenCalledTimes(1);
   expect(vi.mocked(fetch).mock.calls.filter(([url])=>String(url).includes("/api/pronunciation"))).toHaveLength(1);
   view.unmount();
+});
+
+it.each(["guest", "account"])("restores a %s score on remount after the first save fails off-page", async owner => {
+  if (owner === "guest") clearToken(); else setToken(ownerToken("first"));
+  const view = await record();
+  fireEvent.click(screen.getByRole("button", { name: "停止评分" }));
+  await finishScore();
+  const body = saves[0].body;
+  view.unmount();
+  await act(async () => saving.resolve(new Response("{}", { status: 503 })));
+  const raw = JSON.stringify(localStorage);
+  expect(raw).toContain("Original owner line");
+  expect(raw).not.toMatch(/ArrayBuffer|phoneme|accuracy|fluency|pcm|Bearer /);
+  setToken(ownerToken("second"));
+  const other = render(<PronounceButton text="Original owner line" />);
+  expect(screen.queryByRole("button", {name:"重试保存"})).toBeNull();
+  expect(saves).toHaveLength(1);
+  other.unmount();
+  if (owner === "guest") clearToken(); else setToken(ownerToken("first"));
+  saving = deferred<Response>();
+  render(<PronounceButton text="Original owner line" />);
+  const retry = await screen.findByRole("button", {name:"重试保存"});
+  act(() => { retry.click(); retry.click(); });
+  await waitFor(() => expect(saves).toHaveLength(2));
+  expect(saves[1].body).toEqual(body);
+  expect(saves[1].owner).toEqual(saves[0].owner);
+  await act(async () => saving.resolve(Response.json({id:1})));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain("Original owner line");
+  expect(startRecording).toHaveBeenCalledOnce();
+  expect(vi.mocked(fetch).mock.calls.filter(([url])=>String(url).includes("/api/pronunciation"))).toHaveLength(1);
 });
 
 it.each([

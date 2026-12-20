@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist, createJSONStorage } from "zustand/middleware";
+import { studyBookmarkIds } from "../lib/wordStudy";
 import { getAuthGeneration, getToken, tokenCacheIdentity } from "../lib/authToken";
 import { getClientId } from "../lib/clientId";
 import { resilientStorage } from "../lib/resilientStorage";
@@ -7,6 +7,7 @@ import { isWordRecall, sameWord, type WordIdentity } from "../lib/wordReview";
 import { createRetestReceipts, type RetestFeedback } from "./wordRetestReceipts";
 import {
   deleteWord, deleteWordTopic, fillWordDefinition, getWords, getWordTopics, patchWord, patchWordTopic,
+  getStudyWords, lookupWords, type GuestRetry, type StudyPage, type StudyQuery, type WordPage, type WordPageQuery,
   patchWordDefinition, patchWordTopicGroup, postWord, postWordTopic, rateWordRetest, reviewWord,
   type ReviewChoice, type Word, type WordCreate, type WordDefinitionEdit, type WordRetestRating, type WordRetestRound,
   type WordRecall, type WordRetestLearningSnapshot, type WordReviewActivity,
@@ -34,9 +35,8 @@ const mutations = new Map<string, {
 }>();
 const queues = new Map<number, Promise<unknown>>();
 const mastery = new Map<number, {
-  row: Word;
+  confirmed: Word;
   revision: number;
-  confirmed: boolean;
   pending: number;
 }>();
 type ReviewIntent = WordIdentity & {
@@ -119,6 +119,28 @@ function removeReviewIntents(owner: string, remove: (intent: ReviewIntent) => bo
 function wordChanged() {
   return Object.assign(new Error("这条收藏已更新，请返回列表重新打开。"), { code: "word_changed" });
 }
+
+export function pendingGuestRatingCount(guestId: string) {
+  return readReviewIntents("guest:" + guestId).length;
+}
+
+// An archived guest never borrows the current account's store or credentials.
+export async function retryGuestRatings(guest: GuestRetry) {
+  const owner = "guest:" + guest.guestId;
+  if (reviewOwner() === owner) {
+    return useWords.getState().flushGuestReviews(guest.guestId, guest.generation, guest.signal);
+  }
+  for (const intent of readReviewIntents(owner)) {
+    const { id, remembered, key, created_at, activity, recall } = intent;
+    try {
+      const row = await reviewWord(id, remembered, undefined, key, created_at, activity, recall, guest);
+      if (!sameWord(intent, row)) throw wordChanged();
+    } catch (error) {
+      if (!isWordReviewStale(error)) throw error;
+    }
+    removeReviewIntents(owner, item => item.key === key);
+  }
+}
 export function isWordReviewStale(error: unknown): boolean {
   return !!error && typeof error === "object" && (
     ("code" in error && error.code === "word_changed") || ("status" in error && error.status === 404));
@@ -127,17 +149,19 @@ function mutation(text: string, delta: number) {
   const previous = mutations.get(text);
   mutations.set(text, { revision: ++revision, pending: (previous?.pending ?? 0) + delta });
 }
-// Reviews and retests share the same schedule. Never overwrite newer topic or
-// definition edits, or a mastery choice serialized behind the pending rating.
+// A schedule response can predate local topic or definition edits.
+function withSchedule(word: Word, row: Word, mastered = row.mastered): Word {
+  return {
+    ...word, box: row.box, due_at: row.due_at, last_reviewed: row.last_reviewed, familiarity: row.familiarity,
+    learning_pending: row.learning_pending ?? word.learning_pending, mastered,
+  };
+}
+// Keep newer mastery choices visible while updating their rollback baseline.
 function mergeSchedule(words: Word[], row: Word) {
   const edit = mastery.get(row.id);
-  const optimistic = edit && edit.pending > 0 && sameWord(row, edit.row);
-  if (optimistic) edit.confirmed = row.mastered;
-  return words.map(word => sameWord(row, word) ? {
-    ...word, box: row.box, due_at: row.due_at, last_reviewed: row.last_reviewed, familiarity: row.familiarity,
-    learning_pending: row.learning_pending ?? word.learning_pending,
-    mastered: optimistic ? word.mastered : row.mastered,
-  } : word);
+  const optimistic = edit && edit.pending > 0 && sameWord(row, edit.confirmed);
+  if (optimistic) edit.confirmed = row;
+  return words.map(word => sameWord(row, word) ? withSchedule(word, row, optimistic ? word.mastered : row.mastered) : word);
 }
 /** Serialize writes before dispatch, so the server also observes the last intent. */
 function enqueue<T>(id: number, generation: number, action: () => Promise<T>): Promise<T> {
@@ -166,6 +190,12 @@ function enqueueTopic<T>(generation: number, action: () => Promise<T>): Promise<
 interface WordsState {
   retestStorageLimited: boolean;
   words: Word[];
+  library: WordPage | null;
+  libraryDirty: boolean;
+  pageQuery?: WordPageQuery;
+  loadedQuery?: WordPageQuery;
+  lookup: (texts: string[], insensitive?: boolean, signal?: AbortSignal) => Promise<Word[]>;
+  study: (query: StudyQuery, signal?: AbortSignal) => Promise<StudyPage>;
   topics: string[];
   topicsError: boolean;
   defining: ReadonlySet<number>;
@@ -174,7 +204,8 @@ interface WordsState {
   refreshing: boolean;
   error: boolean;
   ensureLoaded: (revalidate?: boolean) => void;
-  refresh: (signal?: AbortSignal) => Promise<void>;
+  flushGuestReviews: (guestId: string, generation: number, signal?: AbortSignal) => Promise<void>;
+  refresh: (signal?: AbortSignal, query?: WordPageQuery) => Promise<void>;
   collect: (payload: WordCreate, onFailure?: (error: unknown) => void) => Promise<Word | undefined> | undefined;
   define: (word: Word) => Promise<void>;
   saveDefinition: (word: Word, changes: WordDefinitionEdit) => Promise<void>;
@@ -190,7 +221,42 @@ interface WordsState {
   removeTopic: (source: string, target: string | null) => Promise<number>;
   reset: () => void;
 }
-export const useWords = create<WordsState>()(persist((set, get) => {
+// Server snapshots are read on demand. Only pending operations and bookmarks
+// need durable storage, independently keyed by learner and receipt.
+export const useWords = create<WordsState>()((set, get) => {
+  const activeLookups = new Set<(word: Word) => boolean>();
+  let studyIds = new Set<number>();
+  let legacyRead: Promise<void> | undefined;
+  function invalidate() {
+    if (get().library || get().refreshing) set({ libraryDirty: true });
+  }
+  function retained() {
+    const scope = reviewScope();
+    const ids = new Set([...studyBookmarkIds(), ...studyIds, ...(get().library?.items.map(w => w.id) ?? [])]);
+    if (scope) for (const intent of readReviewIntents(scope.owner)) ids.add(intent.id);
+    return (w: Word) => ids.has(w.id) || !!mutations.get(w.text)?.pending ||
+      [...activeLookups].some(matches => matches(w));
+  }
+  function readGuard(signal?: AbortSignal) {
+    const generation = ownerGeneration, auth = getAuthGeneration(), scope = reviewScope();
+    return () => {
+      if (signal?.aborted || generation !== ownerGeneration || auth !== getAuthGeneration() ||
+          (scope && !scopeIsCurrent(scope))) throw new DOMException("Read superseded", "AbortError");
+    };
+  }
+  function protectedText(text: string, started: number) {
+    const entry = mutations.get(text);
+    return !!entry && (entry.pending > 0 || entry.revision > started);
+  }
+  // Only replace rows actually covered by the read. Deletions and optimistic
+  // edits that started after the request take precedence over its response.
+  function mergeRead(rows: Word[], started: number, replaces: (word: Word) => boolean) {
+    const ids = new Set(rows.map(w => w.id));
+    const kept = get().words.filter(w => protectedText(w.text, started) || (!ids.has(w.id) && !replaces(w)));
+    const keptIds = new Set(kept.map(w => w.id));
+    const incoming = rows.filter(w => !protectedText(w.text, started) && !keptIds.has(w.id));
+    set({ words: [...kept, ...incoming] });
+  }
   // A text can be shared by existing entries from different scenes. Only
   // replace the row that belongs to this optimistic collection.
   const putWord = (row: Word, previous?: WordIdentity) => set(s => ({
@@ -201,8 +267,9 @@ export const useWords = create<WordsState>()(persist((set, get) => {
   // A read started during an optimistic write protects the local row. Reconcile
   // conflicts only after the last competing write has released that protection.
   const refreshAfterWrites = new Set<string>();
-  function finishMutation(text: string) {
+  function finishMutation(text: string, changed = true) {
     mutation(text, -1);
+    if (changed) invalidate();
     if (!mutations.get(text)?.pending && refreshAfterWrites.delete(text)) void get().refresh();
   }
   function retireStaleWord(target: WordIdentity, generation: number, error: unknown) {
@@ -217,10 +284,11 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       assertReviewScope(scope);
       return action();
     }).finally(() => {
-      if (scope.generation === ownerGeneration) finishMutation(target.text);
+      if (scope.generation === ownerGeneration) finishMutation(target.text, false);
     });
   }
-  async function settleReviewIntents(intents: ReviewIntent[], scope: ReviewScope, requireCachedWord: boolean) {
+  async function settleReviewIntents(intents: ReviewIntent[], scope: ReviewScope, requireCachedWord: boolean,
+    recoverySignal?: AbortSignal) {
     for (const intent of intents) {
       assertReviewScope(scope);
       if (requireCachedWord && !liveWord(intent)) throw wordChanged();
@@ -231,17 +299,23 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       // attempt leaves every unsent decision on disk with its original key.
       let row: Word;
       try {
-        row = await reviewWord(id, remembered, undefined, key, created_at, activity, intent.recall);
+        row = await reviewWord(id, remembered, recoverySignal, key, created_at, activity, intent.recall);
         assertReviewScope(scope);
         if (!sameWord(intent, row)) throw wordChanged();
       } catch (error) {
-        if (scopeIsCurrent(scope) && retireStaleWord(intent, scope.generation, error))
-          removeReviewIntents(scope.owner, item => sameWord(intent, item));
+        // A learning confirmation can expire while a later review of the
+        // same word remains valid. Only retire the rejected operation.
+        if (scopeIsCurrent(scope) && !recoverySignal?.aborted && isWordReviewStale(error)) {
+          removeReviewIntents(scope.owner, item => item.key === key);
+          if (requireCachedWord) retireStaleWord(intent, scope.generation, error);
+          else invalidate();
+        }
         throw error;
       }
       // Another tab may have already advanced the schedule. Confirm the exact
       // receipt, but don't replace the cache from an out-of-date response.
       const acknowledgedHere = removeReviewIntents(scope.owner, item => item.key === key);
+      invalidate();
       set(s => {
         const confirmedReviewReceipts = new Map(s.confirmedReviewReceipts).set(key, { intent, scope });
         if (confirmedReviewReceipts.size > recentReviewReceiptLimit) {
@@ -270,6 +344,9 @@ export const useWords = create<WordsState>()(persist((set, get) => {
     if (intent.running)
       return;
     intent.running = true;
+    // A deletion can hide an optimistic toggle. Keep its confirmation even
+    // after the earlier writes finish and leave the per-word queue.
+    const pendingMastery = mastery.get(intent.row.id);
     mutation(text, 1);
     try {
       while (generation === ownerGeneration) {
@@ -288,7 +365,7 @@ export const useWords = create<WordsState>()(persist((set, get) => {
           if (generation !== ownerGeneration)
             return;
           if (scope && scopeIsCurrent(scope)) removeReviewIntents(scope.owner, item => sameWord(intent.row, item));
-          if (sameWord(intent.row, mastery.get(intent.row.id)?.row)) mastery.delete(intent.row.id);
+          if (sameWord(intent.row, mastery.get(intent.row.id)?.confirmed)) mastery.delete(intent.row.id);
           const removed = intent.row;
           intent.row = { ...removed, id: tempSeq-- };
           if (intent.desired)
@@ -308,7 +385,8 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       if (intent.row.id < 0 && intent.desired)
         hideWord(intent.row);
       else if (intent.row.id > 0 && !intent.desired)
-        putWord(intent.row);
+        putWord(pendingMastery && sameWord(intent.row, pendingMastery.confirmed)
+          ? withSchedule(intent.row, pendingMastery.confirmed) : intent.row);
       if (intent.onFailure) intent.onFailure(error);
       else set({ error: true });
     }
@@ -320,42 +398,125 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       }
     }
   }
-  function applyTopicChanges(updated: Word[]) {
+  function applyTopicChanges(updated: Word[] | { changed: number }) {
+    invalidate();
+    if (!Array.isArray(updated)) return updated.changed;
     const changed = new Map(updated.map(word => [word.id, word]));
     for (const word of updated) mutation(word.text, 0);
     set(s => ({ words: s.words.map(word => {
       const row = changed.get(word.id);
       return row && sameWord(word, row) ? { ...word, topic: row.topic } : word;
     }) }));
+    return updated.length;
   }
   return {
-    words: [], topics: [], topicsError: false, defining: new Set(), retestStorageLimited: false,
+    words: [], library: null, libraryDirty: false, topics: [], topicsError: false, defining: new Set(), retestStorageLimited: false,
     confirmedReviewReceipts: new Map(), fetchedOnce: false, refreshing: false, error: false,
+    flushGuestReviews: async (guestId, generation, signal) => {
+      const scope = reviewScope();
+      if (scope?.owner !== "guest:" + guestId || scope.auth !== generation) return;
+      // Registration can start immediately after reload, with no library page
+      // in memory. The server checks both owner and the original creation time.
+      for (const intent of readReviewIntents(scope.owner)) {
+        signal?.throwIfAborted();
+        assertReviewScope(scope);
+        try {
+          await enqueueReview(intent, scope, () => settleReviewIntents([intent], scope, false, signal));
+        } catch (error) {
+          if (!isWordReviewStale(error)) throw error;
+        }
+      }
+    },
     ensureLoaded: (revalidate = false) => {
-      if ((revalidate || !get().fetchedOnce) && !get().refreshing)
+      if ((revalidate || get().libraryDirty || !get().fetchedOnce) && !get().refreshing)
         void get().refresh();
       else if (!get().refreshing) resumeReviews();
     },
-    refresh: async (signal) => {
-      const scope = reviewScope(), generation = ownerGeneration, started = revision, request = ++refreshRevision;
-      set({ refreshing: true, error: false });
+    lookup: async (texts, insensitive = false, signal) => {
+      const check = readGuard(signal), started = revision;
+      const values = [...new Set(texts.filter(Boolean))];
+      const wanted = new Set(insensitive ? values.map(t => t.toLowerCase()) : values);
+      const matches = (w: Word) => wanted.has(insensitive ? w.text.toLowerCase() : w.text);
+      const rows: Word[] = [];
       try {
-        const rows = await getWords(signal);
-        if ((scope && !scopeIsCurrent(scope)) || generation !== ownerGeneration || request !== refreshRevision)
-          return;
+        for (let i = 0; i < values.length; i += 64) {
+          check();
+          rows.push(...await lookupWords({ texts: values.slice(i, i + 64), insensitive }, signal));
+        }
+      } catch (error) {
+        check();
+        // Only older servers missing the route may return a complete array.
+        // Never turn a transient lookup error into a false "not saved".
+        if (get().library || !error || typeof error !== "object" || !("status" in error) ||
+            (error.status !== 404 && error.status !== 405)) throw error;
+        const fallback = legacyRead ??= get().refresh();
+        try { await fallback; }
+        finally { if (legacyRead === fallback) legacyRead = undefined; }
+        check();
+        if (!get().fetchedOnce || get().library || get().error) throw error;
+        return get().words.filter(matches);
+      }
+      check();
+      if (signal) {
+        activeLookups.add(matches);
+        signal.addEventListener("abort", () => {
+          if (!activeLookups.delete(matches) || (get().fetchedOnce && !get().library)) return;
+          const keep = retained();
+          const words = get().words.filter(w => !matches(w) || keep(w));
+          if (words.length !== get().words.length) set({ words });
+        }, { once: true });
+      }
+      mergeRead([...new Map(rows.map(w => [w.id, w])).values()], started, matches);
+      return get().words.filter(matches);
+    },
+    study: async (query, signal) => {
+      const check = readGuard(signal), started = revision;
+      const page = await getStudyWords(query, signal);
+      check();
+      const previous = studyIds;
+      studyIds = new Set(page.items.map(w => w.id));
+      const keep = retained();
+      mergeRead(page.items, started, w => previous.has(w.id) && !keep(w));
+      return { ...page, items: page.items.flatMap(word => liveWord(word) ?? []) };
+    },
+    refresh: async (signal, query = get().pageQuery) => {
+      const scope = reviewScope(), generation = ownerGeneration, started = revision, request = ++refreshRevision;
+      const check = readGuard(signal);
+      set({ refreshing: true, error: false, libraryDirty: false, pageQuery: query });
+      try {
+        const result = await getWords(signal, query);
+        check();
+        if (request !== refreshRevision) return;
+        const library = Array.isArray(result) ? null : result;
+        const rows = Array.isArray(result) ? result : [...result.items];
+        const checked = new Set(rows.map(w => w.id));
+        if (library) {
+          // Never treat the absence of a receipt target from a page as a
+          // deletion. Check the exact id and incarnation before replaying.
+          const pending = scope ? readReviewIntents(scope.owner).map(i => i.id) : [];
+          const missing = [...new Set([...pending, ...studyBookmarkIds()])].filter(id => !checked.has(id));
+          for (let i = 0; i < missing.length; i += 64) {
+            const ids = missing.slice(i, i + 64);
+            rows.push(...await lookupWords({ ids }, signal));
+            check();
+            if (request !== refreshRevision) return;
+            ids.forEach(id => checked.add(id));
+          }
+        }
         set(s => {
           const protectedTexts = new Set([...mutations].filter(([, m]) => m.pending > 0 || m.revision > started).map(([text]) => text));
-          const local = s.words.filter(w => protectedTexts.has(w.text));
+          const local = s.words.filter(w => protectedTexts.has(w.text) ||
+            (library && !checked.has(w.id) && [...activeLookups].some(matches => matches(w))));
           const protectedIds = new Set(local.map(w => w.id));
           const words = [...local, ...rows.filter(w => !protectedTexts.has(w.text) && !protectedIds.has(w.id))];
           // An authoritative row can replace an old SQLite id. Retire only
           // missing incarnations, never pending receipts for the live row.
           if (scope) removeReviewIntents(scope.owner, item =>
-            !protectedTexts.has(item.text) && !words.some(word => sameWord(item, word)));
+            (!library || checked.has(item.id)) && !protectedTexts.has(item.text) && !words.some(word => sameWord(item, word)));
           for (const [id, status] of mastery) {
-            if (!status.pending && !protectedTexts.has(status.row.text)) mastery.delete(id);
+            if (!status.pending && !protectedTexts.has(status.confirmed.text)) mastery.delete(id);
           }
-          return { words, fetchedOnce: true, refreshing: false };
+          return { words, library, loadedQuery: query, fetchedOnce: true, refreshing: false };
         });
         if (scope && scopeIsCurrent(scope)) resumeReviews();
       }
@@ -462,32 +623,38 @@ export const useWords = create<WordsState>()(persist((set, get) => {
     },
     toggleMaster: word => {
       const { id } = word;
-      const generation = ownerGeneration, target = liveWord(word);
-      if (!target || id < 0)
+      const scope = reviewScope(), target = liveWord(word);
+      if (!scope || !target || id < 0)
         return;
+      // Snapshot at click time. A rating chosen while this toggle is queued
+      // must run after it, even if an earlier review needs another attempt.
+      const earlier = readReviewIntents(scope.owner).filter(intent => sameWord(target, intent));
       const previous = mastery.get(id);
-      const status = previous && sameWord(target, previous.row) ? previous : { row: target, revision: 0, confirmed: target.mastered, pending: 0 };
+      const status = previous && sameWord(target, previous.confirmed) ? previous : { confirmed: target, revision: 0, pending: 0 };
       mastery.set(id, status);
       status.pending++;
       const current = ++status.revision, mastered = !target.mastered;
       mutation(target.text, 1);
       set(s => ({ words: s.words.map(w => w.id === id ? { ...w, mastered } : w) }));
-      void enqueue(id, generation, () => {
+      void enqueue(id, scope.generation, async () => {
+        if (earlier.length) await settleReviewIntents(earlier, scope, true);
+        assertReviewScope(scope);
         if (!liveWord(target)) throw new DOMException("Word changed", "AbortError");
         return patchWord(target, mastered);
       }).then(row => {
-        if (generation !== ownerGeneration || mastery.get(id) !== status || !liveWord(target))
+        if (!scopeIsCurrent(scope) || mastery.get(id) !== status)
           return;
         if (!sameWord(target, row)) throw wordChanged();
-        status.confirmed = row.mastered;
-        if (current === status.revision)
+        status.confirmed = row;
+        if (current === status.revision && liveWord(target))
           set(s => ({ words: s.words.map(w => w.id === id ? { ...w, mastered: row.mastered } : w) }));
       }).catch(error => {
-        if (retireStaleWord(target, generation, error)) return;
-        if (generation === ownerGeneration && mastery.get(id) === status && current === status.revision && liveWord(target))
-          set(s => ({ words: s.words.map(w => w.id === id ? { ...w, mastered: status.confirmed } : w) }));
+        if (!scopeIsCurrent(scope) || mastery.get(id) !== status || !liveWord(target)) return;
+        if (retireStaleWord(target, scope.generation, error)) return;
+        if (current === status.revision)
+          set(s => ({ words: s.words.map(w => w.id === id ? { ...w, mastered: status.confirmed.mastered } : w) }));
       }).finally(() => {
-        if (generation === ownerGeneration) {
+        if (scope.generation === ownerGeneration) {
           finishMutation(target.text);
           status.pending--;
           // Idle writes no longer own a rollback baseline. The next toggle
@@ -521,9 +688,9 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       return enqueueTopic(generation, async () => {
         const updated = await patchWordTopicGroup(source, target);
         if (generation !== ownerGeneration) throw new DOMException("Owner changed", "AbortError");
-        applyTopicChanges(updated);
-        await Promise.all([get().refreshTopics(), ...(!updated.length ? [get().refresh()] : [])]);
-        return updated.length;
+        const count = applyTopicChanges(updated);
+        await Promise.all([get().refreshTopics(), ...(!get().library && !count ? [get().refresh()] : [])]);
+        return count;
       });
     },
     refreshTopics: async signal => {
@@ -555,10 +722,10 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         if (generation !== ownerGeneration) throw new DOMException("Owner changed", "AbortError");
         topicReadRevision++;
         set(s => ({ topics: s.topics.filter(name => name !== source) }));
-        applyTopicChanges(updated);
+        const count = applyTopicChanges(updated);
         void get().refreshTopics();
-        if (!updated.length) await get().refresh();
-        return updated.length;
+        if (!get().library && !count) await get().refresh();
+        return count;
       });
     },
     review: async (word, remembered, intentId, activity, recall) => {
@@ -618,9 +785,10 @@ export const useWords = create<WordsState>()(persist((set, get) => {
         }
         assertReviewScope(scope);
         const updated = result.updated_word;
+        invalidate();
         if (result.confirmed_rating === action && updated && sameWord(word, updated) && liveWord(word)) {
           set(s => ({ words: mergeSchedule(s.words, updated) }));
-        } else if (get().fetchedOnce || liveWord(word)) {
+        } else if (!get().library && (get().fetchedOnce || liveWord(word))) {
           // Older servers omit the rated card. Revalidate after all writes, even
           // if the user left the retest via navigation before this response.
           refreshAfterWrites.add(word.text);
@@ -639,11 +807,15 @@ export const useWords = create<WordsState>()(persist((set, get) => {
       definitionEdits.clear();
       mutations.clear();
       refreshAfterWrites.clear();
+      studyIds.clear();
+      legacyRead = undefined;
+      activeLookups.clear();
       queues.clear();
       topicWrites = Promise.resolve();
       mastery.clear();
-      set({ words: [], topics: [], topicsError: false, defining: new Set(), confirmedReviewReceipts: new Map(),
+      set({ words: [], library: null, pageQuery: undefined, loadedQuery: undefined, libraryDirty: false,
+        topics: [], topicsError: false, defining: new Set(), confirmedReviewReceipts: new Map(),
         fetchedOnce: false, refreshing: false, error: false, retestStorageLimited: false });
     },
   };
-}, { name: "spoken-words", skipHydration: true, storage: createJSONStorage(() => resilientStorage), partialize: s => ({ words: s.words.filter(w => w.id > 0) }) }));
+});

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Mic, Square } from "lucide-react";
 import { startRecording, type ActiveRecorder } from "../lib/recorder";
-import { postPronunciation, savePractice, type PronunciationResult } from "../lib/api";
+import { postPronunciation, type PronunciationResult } from "../lib/api";
 import { createPronunciationStream, type PronunciationStream } from "../lib/pronunciationStream";
 import { PronunciationFeedback } from "./PronunciationFeedback";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
-import { createPracticeId } from "../lib/sessionSave";
+import { queueScore, scoreSnapshot, sendScore, subscribeScores, type PendingScore } from "../lib/pronunciationSaves";
 import { MAX_AUDIO_BYTES, MAX_RECORDING_MS } from "../lib/audioLimits";
 import { bindInteraction, getInteraction, newInteractionId, reportTiming } from "../lib/telemetry";
 
@@ -28,7 +28,7 @@ export function PronounceButton({ text }: { text: string }) {
   const [err, setErr] = useState<string | null>(null);
   const operationRef = useRef<RecordingOperation | null>(null);
   const textRef = useRef(text); textRef.current = text;
-  const saveRef = useRef<{ generation: number; key: string; score: number; text: string; pending: boolean } | null>(null);
+  const saveRef = useRef<(PendingScore & { pending: boolean }) | null>(null);
   const [saveError, setSaveError] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -54,8 +54,20 @@ export function PronounceButton({ text }: { text: string }) {
       cancel(); setState("idle"); setResult(null); setErr(null); setSaveError(false); setSaving(false);
     }
     reset();
+    const previous = scoreSnapshot().find(row => row.text === text);
+    if (previous) {
+      saveRef.current = { ...previous, pending: false };
+      setSaveError(true);
+    }
     const unsubscribe = subscribeAuthGeneration(reset);
-    return () => { unsubscribe(); cancel(); };
+    const unsubscribeScores = subscribeScores(() => {
+      const current = saveRef.current;
+      if (current?.owner && !current.pending && !scoreSnapshot().some(row => row.key === current.key)) {
+        saveRef.current = null;
+        setSaveError(false);
+      }
+    });
+    return () => { unsubscribe(); unsubscribeScores(); cancel(); };
   }, [text]);
 
   function isCurrent(operation: RecordingOperation) {
@@ -78,11 +90,7 @@ export function PronounceButton({ text }: { text: string }) {
     save.pending = true; setSaving(true); setSaveError(false);
     const current = () => saveRef.current === save && save.generation === getAuthGeneration() && textRef.current === save.text;
     try {
-      const reference = Array.from(save.text);
-      const title = reference.slice(0, 200).join("");
-      const detail = reference.length > 200 ? JSON.stringify({ reference_text: save.text }) : "";
-      // A write dispatched under its original identity survives route changes.
-      await savePractice("pronunciation", save.score, title, detail, undefined, save.key);
+      await sendScore(save);
     } catch { if (current()) setSaveError(true); }
     finally { if (current()) { save.pending = false; setSaving(false); } }
   }
@@ -104,7 +112,7 @@ export function PronounceButton({ text }: { text: string }) {
       if (!isCurrent(operation)) return;
       reportStop(operation, "ok", streamed ? "relay" : "buffered");
       setResult(scored);
-      saveRef.current = { generation: operation.generation, key: createPracticeId(), score: scored.overall, text: operation.text, pending: false };
+      saveRef.current = { ...queueScore(operation.text, scored.overall, operation.generation), pending: false };
       void persist();
       operationRef.current = null; operation.stream?.close(); setState("idle");
     } catch (error) { fail(operation, error); }
@@ -146,7 +154,8 @@ export function PronounceButton({ text }: { text: string }) {
       {err && <span className="ml-2 text-[0.66rem] font-semibold text-[#e6503d]">{err}</span>}
       {result && <PronunciationFeedback result={result} title="跟读评分" />}
       {saving && <p role="status">正在保存评分…</p>}
-      {saveError && <div><p role="alert">评分尚未确认保存，请重试。</p><button type="button" onClick={() => void persist()}>重试保存</button></div>}
+      {saveError && <div><p role="alert">跟读 {saveRef.current?.score} 分，尚未确认保存。{saveRef.current?.memoryOnly && "本机存储不可用，请在离开前重试。"}</p>
+        <button type="button" className="ui-link" onClick={() => void persist()}>重试保存</button></div>}
     </div>
   );
 }

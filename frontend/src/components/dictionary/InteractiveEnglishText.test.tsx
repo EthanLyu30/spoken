@@ -3,16 +3,20 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { postDictionaryLookup } from "../../lib/api";
 import { clearDictionarySessionCache } from "../../lib/dictionary";
+import { useWords } from "../../store/words";
 import { DictionaryProvider } from "./DictionaryProvider";
 import { DictionarySceneContext } from "./DictionaryContext";
 import { InteractiveEnglishText } from "./InteractiveEnglishText";
 
-const { collectWord } = vi.hoisted(() => ({
+const { collectWord, lookupWords } = vi.hoisted(() => ({
   collectWord: vi.fn(),
+  lookupWords: vi.fn(),
 }));
 
 vi.mock("../../lib/api", () => ({
   postDictionaryLookup: vi.fn(),
+  postWord: collectWord,
+  lookupWords,
 }));
 
 vi.mock("../../lib/speech", () => ({
@@ -20,15 +24,6 @@ vi.mock("../../lib/speech", () => ({
     done: Promise.resolve(),
     stop: vi.fn(),
   })),
-}));
-
-vi.mock("../../store/words", () => ({
-  useWords: (
-    selector: (state: {
-      words: never[];
-      collect: typeof collectWord;
-    }) => unknown,
-  ) => selector({ words: [], collect: collectWord }),
 }));
 
 const worldEntry = {
@@ -43,9 +38,38 @@ const worldEntry = {
 describe("InteractiveEnglishText", () => {
   beforeEach(() => {
     clearDictionarySessionCache();
-    collectWord.mockReset();
+    useWords.getState().reset();
+    lookupWords.mockReset().mockResolvedValue([]);
+    collectWord.mockReset().mockImplementation(async word => ({
+      id: 11, mastered: false, created_at: "2026-12-10", scenario_id: "", ...word,
+    }));
     vi.mocked(postDictionaryLookup).mockReset();
     vi.mocked(postDictionaryLookup).mockResolvedValue(worldEntry);
+  });
+
+  it("recognizes a differently cased saved word outside the current page", async () => {
+    lookupWords.mockResolvedValueOnce([{ id: 73, text: "WORLD", meaning: "世界", example: "", kind: "word",
+      scenario_id: "cafe", mastered: false, created_at: "2026-11-01" }]);
+    render(<DictionaryProvider><InteractiveEnglishText text="world" /></DictionaryProvider>);
+    await userEvent.click(screen.getByRole("button", { name: "查询 world" }));
+    expect(await screen.findByRole("button", { name: "已收藏" })).toBeDisabled();
+    expect(lookupWords).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ texts: ["world"], insensitive: true }), expect.any(AbortSignal),
+    );
+    expect(collectWord).not.toHaveBeenCalled();
+  });
+
+  it("keeps the definition available but does not add a word until its saved status is known", async () => {
+    lookupWords.mockRejectedValueOnce(new Error("offline"));
+    render(<DictionaryProvider><InteractiveEnglishText text="world" /></DictionaryProvider>);
+    await userEvent.click(screen.getByRole("button", { name: "查询 world" }));
+    expect(await screen.findByText("世界")).toBeVisible();
+    const retry = await screen.findByRole("button", { name: "重试读取收藏" });
+    expect(screen.queryByRole("button", { name: "加入生词本" })).toBeNull();
+    await userEvent.click(retry);
+    expect(await screen.findByRole("button", { name: "加入生词本" })).toBeEnabled();
+    expect(collectWord).not.toHaveBeenCalled();
+    expect(postDictionaryLookup).toHaveBeenCalledOnce();
   });
 
   it("keeps punctuation visible and opens a word lookup", async () => {

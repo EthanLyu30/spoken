@@ -17,9 +17,9 @@ interface BuddyHeroProps {
 export function BuddyHero({ greeting }: BuddyHeroProps) {
   const owner = useAuth(s => s.user?.id ?? null);
   const { stats } = useProfileData(owner, false);
-  const words = useWords((s) => s.words);
   const ensureLoaded = useWords((s) => s.ensureLoaded);
-  const wordCount = words.filter((w) => w.kind !== "sentence").length;
+  const wordCount = useWords(s => s.library?.word_count ??
+    (s.fetchedOnce && !s.error ? s.words.filter(word => word.kind !== "sentence").length : "—"));
 
   useEffect(() => {
     ensureLoaded();

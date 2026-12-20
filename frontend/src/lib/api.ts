@@ -5,7 +5,8 @@
  * (see vite.config.ts). In other environments, set VITE_API_BASE_URL.
  */
 import { getAuthGeneration, assertAuthGeneration } from "./authToken";
-import { getClientId } from "./clientId";
+import { browserGuestHistoryIds, getClientId } from "./clientId";
+import { deviceTimezone } from "./learningDay";
 import { readChatStream } from "./chatStream";
 import { transcribeDirect } from "./directAsr";
 import { withTimeout } from "./requestTimeout";
@@ -16,7 +17,7 @@ import { AsrQuotaError, asrProviderError, isAsrQuotaCooling, isAsrQuotaError } f
 import { asrFailure, asrFallbackReason, DirectAsrCooldownError, type AsrFallbackReason } from "./asrDiagnostics";
 import { recordCreationQuery } from "./practiceRecordStatus";
 export { withTimeout } from "./requestTimeout";
-import { ApiError, authHeader, BASE_URL, wordLearningHeader } from "./httpCommon";
+import { ApiError, authHeader, BASE_URL, requestError, wordLearningHeader } from "./httpCommon";
 import { request, readMetadata } from "./httpClient";
 import type { ChatRole, CorrectionCategory, WordRecall, WordRetestRating, WordReviewActivity } from "./apiContract";
 export type { ChatRole, CorrectionCategory, WordRecall, WordRetestRating, WordReviewActivity };
@@ -677,12 +678,10 @@ export function savePractice(
   detail = "",
   signal?: AbortSignal,
   clientRequestId?: string,
+  guest?: GuestRetry,
 ): Promise<PracticeRecord> {
-  return request<PracticeRecord>("/api/practice", {
-    method: "POST",
-    body: JSON.stringify({ kind, score, title, detail, client_request_id: clientRequestId }),
-    signal,
-  });
+  const body = JSON.stringify({ kind, score, title, detail, client_request_id: clientRequestId });
+  return guest ? submitGuestReceipt(guest, "/api/practice", body) : request("/api/practice", { method: "POST", body, signal });
 }
 
 export function getPractice(kind?: string, limit = 100, signal?: AbortSignal, force = false): Promise<PracticeRecord[]> {
@@ -772,28 +771,96 @@ export interface Word {
   last_reviewed?: string | null;
 }
 
-export function getWords(signal?: AbortSignal): Promise<Word[]> {
-  return request<Word[]>("/api/words", { signal });
+export type WordCursor = { stamp: string | null; id: number };
+export type WordFilters = {
+  topic?: string; kind?: "all" | "word" | "sentence"; familiarity?: string;
+  query?: string; mode?: "translate" | "cloze" | "flip";
+};
+export type WordPageQuery = WordFilters & {
+  after?: WordCursor; before?: WordCursor; locate?: number;
+};
+export type WordPage = {
+  items: Word[]; total: number; filtered: number; word_count: number; offset: number;
+  after: WordCursor | null; before: WordCursor | null;
+  topics: { name: string; count: number; inferred: boolean }[];
+  scene_id: string | null;
+  learn: number; due: number; early: number; next_due_at: string | null;
+  mode: "translate" | "cloze" | "flip"; recall_count: number;
+};
+export type StudyQuery = WordFilters & {
+  activity: "learn" | "due" | "early"; size: number; after?: WordCursor; as_of?: string;
+};
+export type StudyPage = { items: Word[]; after: WordCursor | null; as_of: string; next_count: number };
+export const WORD_PAGE_SIZE = 30;
+
+// The original GET remains available for older clients. New readers never
+// concatenate pages. Keep free text and word selections out of access logs.
+export function getWords(signal?: AbortSignal, query?: WordPageQuery): Promise<WordPage | Word[]> {
+  if (!query) return request(`/api/words?limit=${WORD_PAGE_SIZE}`, { signal, cache: "no-store" });
+  return request("/api/words/query", {
+    method: "POST", body: JSON.stringify({ ...query, limit: WORD_PAGE_SIZE }), signal, cache: "no-store",
+  });
+}
+
+export function getStudyWords(query: StudyQuery, signal?: AbortSignal): Promise<StudyPage> {
+  return request("/api/words/study", { method: "POST", body: JSON.stringify(query), signal, cache: "no-store" });
+}
+
+export function lookupWords(body: { texts?: string[]; ids?: number[]; insensitive?: boolean }, signal?: AbortSignal): Promise<Word[]> {
+  return request("/api/words/lookup", { method: "POST", body: JSON.stringify(body), signal, cache: "no-store" });
+}
+
+async function guestRead<T>(guestId: string, signal: AbortSignal, path: string): Promise<T> {
+  const response = await fetch(BASE_URL + path, {
+    headers: { "X-Client-Id": guestId, ...wordLearningHeader(path) },
+    credentials: "omit",
+    cache: "no-store",
+    signal: withTimeout(signal, 12_000),
+  });
+  if (!response.ok) throw new ApiError("无法读取游客记录", response.status);
+  return response.json() as Promise<T>;
+}
+
+// Explicit retries in guest history must never pick up an account's Bearer
+// token, or retry a claimed guest's write without the claim check.
+export type GuestRetry = { guestId: string; generation: number; signal: AbortSignal };
+async function submitGuestReceipt<T>(retry: GuestRetry, path: string, body: string): Promise<T> {
+  const { guestId, generation, signal } = retry;
+  if (!browserGuestHistoryIds().includes(guestId)) throw new Error("游客记录来源已变更");
+  assertAuthGeneration(generation, signal);
+  const response = await fetch(BASE_URL + path, {
+    method: "POST", credentials: "omit", body, signal: withTimeout(signal, 12_000),
+    headers: { "Content-Type": "application/json", "X-Client-Id": guestId, "X-Claim-Protocol": "1",
+      "X-Timezone": deviceTimezone(), ...wordLearningHeader(path), ...traceHeaders(signal) },
+  });
+  if (!response.ok) {
+    const error = await requestError(response, path, "POST");
+    assertAuthGeneration(generation, signal);
+    throw error;
+  }
+  const result = await response.json() as T;
+  assertAuthGeneration(generation, signal);
+  return result;
+}
+
+export async function getGuestWords(guestId: string, signal: AbortSignal, after?: WordCursor) {
+  const params = new URLSearchParams({ limit: String(WORD_PAGE_SIZE) });
+  if (after?.stamp) {
+    params.set("before_time", after.stamp);
+    params.set("before_id", String(after.id));
+  }
+  const page = await guestRead<WordPage | Word[]>(guestId, signal, `/api/words?${params}`);
+  return Array.isArray(page) ? { words: page, nextWords: null } : { words: page.items, nextWords: page.after };
 }
 
 /** Explicit guest read, independent of the account store and its progress cache. */
 export async function readGuestHistory(guestId: string, signal: AbortSignal) {
-  async function list<T>(path: string): Promise<T[]> {
-    const response = await fetch(BASE_URL + path, {
-      headers: { "X-Client-Id": guestId, ...wordLearningHeader(path) },
-      credentials: "omit",
-      cache: "no-store",
-      signal: withTimeout(signal, 12_000),
-    });
-    if (!response.ok) throw new ApiError("无法读取游客记录", response.status);
-    return response.json() as Promise<T[]>;
-  }
-  const [sessions, practice, words] = await Promise.all([
-    list<SessionSummary>("/api/sessions"),
-    list<PracticeRecord>("/api/practice?limit=100"),
-    list<Word>("/api/words"),
+  const [sessions, practice, bag] = await Promise.all([
+    guestRead<SessionSummary[]>(guestId, signal, "/api/sessions"),
+    guestRead<PracticeRecord[]>(guestId, signal, "/api/practice?limit=100"),
+    getGuestWords(guestId, signal),
   ]);
-  return { sessions, practice, words };
+  return { sessions, practice, ...bag };
 }
 
 export function postWord(payload: WordCreate, signal?: AbortSignal): Promise<Word> {
@@ -863,13 +930,11 @@ export function rateWordRetest(id: string, position: number, rating: WordRetestR
 }
 
 export function reviewWord(id: number, choice: ReviewChoice, signal?: AbortSignal, clientRequestId?: string,
-  createdAt?: string, activity?: WordReviewActivity, recall?: WordRecall): Promise<Word> {
-  return request<Word>(`/api/words/${id}/review`, {
-    method: "POST",
-    body: JSON.stringify({ remembered: choice === true, client_request_id: clientRequestId, created_at: createdAt, activity, recall,
-      ...(choice === "uncertain" ? { uncertain: true } : {}) }),
-    signal,
-  });
+  createdAt?: string, activity?: WordReviewActivity, recall?: WordRecall, guest?: GuestRetry): Promise<Word> {
+  const path = `/api/words/${id}/review`;
+  const body = JSON.stringify({ remembered: choice === true, client_request_id: clientRequestId, created_at: createdAt,
+    activity, recall, ...(choice === "uncertain" ? { uncertain: true } : {}) });
+  return guest ? submitGuestReceipt(guest, path, body) : request(path, { method: "POST", body, signal });
 }
 
 export function patchWord(word: Pick<Word, "id" | "created_at">, mastered: boolean, signal?: AbortSignal): Promise<Word> {
@@ -892,8 +957,8 @@ export function patchWordDefinition(word: Pick<Word, "id" | "created_at">, chang
   });
 }
 
-export function patchWordTopicGroup(source: string, target: string | null): Promise<Word[]> {
-  return request<Word[]>("/api/words/topics", { method: "PATCH", body: JSON.stringify({ source, target }) });
+export function patchWordTopicGroup(source: string, target: string | null): Promise<Word[] | { changed: number }> {
+  return request("/api/words/topics", { method: "PATCH", body: JSON.stringify({ source, target, compact: true }) });
 }
 
 export function getWordTopics(signal?: AbortSignal): Promise<string[]> {
@@ -904,8 +969,8 @@ export function postWordTopic(name: string): Promise<string> {
   return request("/api/words/topics", { method: "POST", body: JSON.stringify({ name }) });
 }
 
-export function deleteWordTopic(source: string, target: string | null): Promise<Word[]> {
-  return request("/api/words/topics", { method: "DELETE", body: JSON.stringify({ source, target }) });
+export function deleteWordTopic(source: string, target: string | null): Promise<Word[] | { changed: number }> {
+  return request("/api/words/topics", { method: "DELETE", body: JSON.stringify({ source, target, compact: true }) });
 }
 
 export interface TranslationGrade {

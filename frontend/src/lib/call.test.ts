@@ -20,6 +20,7 @@ interface FakeProcessor {
 }
 
 let latestProcessor: FakeProcessor | null = null;
+let latestTrack: { onended: (() => void) | null };
 
 class FakeAudioContext {
   sampleRate = 16_000;
@@ -53,11 +54,10 @@ class FakeAudioContext {
   }
 }
 
-function pushFrame(value: number | Float32Array, samples = 4_096): void {
-  const processor = latestProcessor;
-  if (!processor?.onaudioprocess) throw new Error("audio graph not ready");
+function pushFrame(value: number | Float32Array, samples = 4_096, process = latestProcessor?.onaudioprocess): void {
+  if (!process) throw new Error("audio graph not ready");
   const pcm = typeof value === "number" ? new Float32Array(samples).fill(value) : value;
-  processor.onaudioprocess({
+  process({
     inputBuffer: {
       getChannelData: () => pcm,
     },
@@ -69,13 +69,22 @@ function pushMs(ms: number, value: number): void {
   for (let i = 0; i < frames; i++) pushFrame(value, 320);
 }
 
+async function reconnectMic() {
+  const previous = latestProcessor;
+  latestTrack.onended!();
+  await vi.waitFor(() => expect(latestProcessor).not.toBe(previous));
+}
+
 describe("voice call ASR engine boundaries", () => {
   beforeEach(() => {
     mocks.openAsrStream.mockReset();
     vi.stubGlobal("AudioContext", FakeAudioContext);
-    const track = { onended: null, stop: vi.fn() };
     Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
-      getUserMedia: vi.fn(async () => ({ getAudioTracks: () => [track], getTracks: () => [track] })),
+      getUserMedia: vi.fn(async () => {
+        const track = { onended: null, stop: vi.fn() };
+        latestTrack = track;
+        return { getAudioTracks: () => [track], getTracks: () => [track] };
+      }),
     } });
   });
 
@@ -555,18 +564,211 @@ describe("voice call ASR engine boundaries", () => {
     } finally { call.end(); }
   });
 
-  it("releases a microphone which finishes reconnecting after hangup", async () => {
-    const first = { onended: null as (() => void) | null, stop: vi.fn() };
+  it("keeps interrupted speech and captions out of the new microphone's direct stream", async () => {
+    const old = { transport: "direct", send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn().mockResolvedValue("mixed") };
+    const fresh = { transport: "direct", send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn().mockResolvedValue("fresh") };
+    mocks.openAsrStream.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh);
+    const onPartial = vi.fn();
+    const reply = vi.fn();
+    const transcribe = vi.fn();
+    const call = await startVoiceCall({ onPhase: vi.fn(), onPartial, transcribe, reply, onError: vi.fn() });
+    try {
+      pushMs(260, 0.2);
+      await Promise.resolve();
+      pushMs(100, 0.2);
+      const oldFrames = old.send.mock.calls.length;
+      expect(oldFrames).toBeGreaterThan(0);
+      const previous = mocks.openAsrStream.mock.calls[0][0];
+      previous.onPartial("draft");
+      await reconnectMic();
+
+      pushMs(400, 0.1);
+      await Promise.resolve();
+      previous.onPartial("late draft");
+      pushMs(920, 0);
+      previous.onClose(new Error("late disconnect"));
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+      expect(old.send).toHaveBeenCalledTimes(oldFrames);
+      expect(old.close).toHaveBeenCalledOnce();
+      expect(old.finishUtterance).not.toHaveBeenCalled();
+      expect(onPartial.mock.calls).toEqual([["draft"], [""]]);
+      expect(fresh.finishUtterance).toHaveBeenCalledOnce();
+      expect(getInteraction(fresh)).not.toBe(getInteraction(old));
+      expect(reply.mock.calls[0][0]).toBe("fresh");
+      expect(reply.mock.calls[0][1].byteLength).toBe((400 + 920) * 32);
+      expect(transcribe).not.toHaveBeenCalled();
+    } finally { call.end(); }
+  });
+
+  it("retires an opening ASR stream before the new microphone begins speaking", async () => {
+    const late = { send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn() };
+    const fresh = { send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn() };
+    let open!: (stream: typeof late) => void;
+    mocks.openAsrStream.mockReturnValueOnce(new Promise(resolve => { open = resolve; })).mockResolvedValueOnce(fresh);
+    const call = await startVoiceCall({ onPhase: vi.fn(), transcribe: vi.fn(), reply: vi.fn(), onError: vi.fn() });
+    try {
+      pushMs(260, 0.1);
+      const signal = mocks.openAsrStream.mock.calls[0][2] as AbortSignal;
+      await reconnectMic();
+      pushMs(200, 0.2);
+      open(late);
+      await Promise.resolve();
+      pushMs(100, 0.2);
+      expect(signal.aborted).toBe(true);
+      expect(late.close).toHaveBeenCalledOnce();
+      expect(late.send).not.toHaveBeenCalled();
+      expect(fresh.send).toHaveBeenCalled();
+    } finally { call.end(); }
+  });
+
+  it("does not reply to a late buffered transcription after the new microphone's answer", async () => {
+    let finish!: (text: string) => void;
+    const transcribe = vi.fn().mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce("second");
+    const reply = vi.fn();
+    const onError = vi.fn();
+    const call = await startVoiceCall({ onPhase: vi.fn(), preferLocalAsr: () => true, transcribe, reply, onError });
+    try {
+      pushMs(300, 0.2);
+      pushMs(920, 0);
+      const signal = transcribe.mock.calls[0][2] as AbortSignal;
+      await reconnectMic();
+      pushMs(300, 0.1);
+      pushMs(920, 0);
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+      finish("previous");
+      await Promise.resolve();
+      expect(reply.mock.calls.map(([text]) => text)).toEqual(["second"]);
+      expect(signal.aborted).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+    } finally { call.end(); }
+  });
+
+  it("does not retry a disconnected microphone's pending live final as a buffered turn", async () => {
+    let fail!: (error: Error) => void;
+    const old = { send: vi.fn(), close: vi.fn(), finishUtterance: vi.fn(() => new Promise((_, reject) => { fail = reject; })) };
+    mocks.openAsrStream.mockResolvedValueOnce(old);
+    const transcribe = vi.fn().mockResolvedValue("previous");
+    const reply = vi.fn();
+    const onError = vi.fn();
+    const call = await startVoiceCall({ onPhase: vi.fn(), transcribe, reply, onError });
+    try {
+      pushMs(300, 0.1);
+      await Promise.resolve();
+      pushMs(920, 0);
+      await reconnectMic();
+      fail(new Error("old connection closed"));
+      await Promise.resolve();
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(reply).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    } finally { call.end(); }
+  });
+
+  it.each(["thinking", "speaking"])("interrupts a %s reply on reconnect without disturbing the next turn", async phase => {
+    const onPhase = vi.fn();
+    const interrupt = vi.fn();
+    let finishReply!: () => void;
+    let finishSecond!: (text: string) => void;
+    const reply = vi.fn().mockReturnValueOnce(new Promise<void>(resolve => { finishReply = resolve; }));
+    const transcribe = vi.fn().mockResolvedValueOnce("first").mockReturnValueOnce(new Promise(resolve => { finishSecond = resolve; }));
+    const call = await startVoiceCall({ onPhase, preferLocalAsr: () => true, transcribe, reply, interrupt, onError: vi.fn() });
+    try {
+      pushMs(300, 0.1);
+      pushMs(920, 0);
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+      const [, , onSpeaking, signal] = reply.mock.calls[0];
+      if (phase === "speaking") {
+        onSpeaking();
+        pushMs(200, 0.2); // below the barge-in threshold
+      }
+      await reconnectMic();
+      expect(signal.aborted).toBe(true);
+      expect(interrupt).toHaveBeenCalledOnce();
+      onSpeaking();
+      expect(onPhase).toHaveBeenLastCalledWith("listening");
+      pushMs(300, 0.1);
+      pushMs(920, 0);
+      expect(transcribe).toHaveBeenCalledTimes(2);
+      expect(transcribe.mock.calls[1][0].byteLength).toBe((300 + 920) * 32);
+      finishReply();
+      await Promise.resolve();
+      pushMs(260, 0.2);
+      expect(interrupt).toHaveBeenCalledOnce();
+      expect(onPhase).toHaveBeenLastCalledWith("thinking");
+    } finally { call.end(); finishReply(); finishSecond(""); }
+  });
+
+  it("ignores queued audio and track events from a replaced microphone", async () => {
+    const call = await startVoiceCall({ onPhase: vi.fn(), transcribe: vi.fn(), reply: vi.fn(), onError: vi.fn() });
+    try {
+      const queuedAudio = latestProcessor!.onaudioprocess;
+      const queuedEnd = latestTrack.onended!;
+      await reconnectMic();
+      pushFrame(0.2, 4_096, queuedAudio);
+      queuedEnd();
+      expect(mocks.openAsrStream).not.toHaveBeenCalled();
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(2);
+    } finally { call.end(); }
+  });
+
+  it("retries if the replacement track ends while its audio graph is still starting", async () => {
+    const onPhase = vi.fn();
+    const call = await startVoiceCall({ onPhase, transcribe: vi.fn(), reply: vi.fn(), onError: vi.fn() });
+    vi.useFakeTimers();
+    let resume!: () => void;
+    const resumeContext = vi.spyOn(FakeAudioContext.prototype, "resume")
+      .mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
+    try {
+      latestTrack.onended!();
+      await vi.advanceTimersByTimeAsync(0);
+      latestTrack.onended!();
+      resume();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(3);
+      expect(onPhase.mock.calls).toEqual([["listening"], ["reconnecting"], ["listening"]]);
+    } finally { call.end(); resumeContext.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it("releases a microphone which finishes reconnecting after hangup and ignores a stale ASR deadline", async () => {
     const late = { onended: null, stop: vi.fn() };
-    let complete: (stream: unknown) => void = () => {};
-    const getUserMedia = vi.fn().mockResolvedValueOnce({ getAudioTracks: () => [first], getTracks: () => [first] }).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
-    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
-    const call = await startVoiceCall({ onPhase: vi.fn(), preferLocalAsr: () => true, transcribe: vi.fn(), reply: vi.fn(), onError: vi.fn() });
-    first.onended?.();
-    await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
-    call.end();
-    complete({ getAudioTracks: () => [late], getTracks: () => [late] });
-    await vi.waitFor(() => expect(late.stop).toHaveBeenCalledOnce());
+    let complete!: (stream: MediaStream) => void;
+    let finish!: (text: string) => void;
+    const transcribe = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    const onPhase = vi.fn();
+    const onError = vi.fn();
+    const reply = vi.fn();
+    vi.useFakeTimers();
+    const call = await startVoiceCall({ onPhase, preferLocalAsr: () => true, transcribe, reply, onError });
+    try {
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+      pushMs(300, 0.2);
+      pushMs(920, 0);
+      await vi.advanceTimersByTimeAsync(45_000); // deadline fired but transcription has not settled
+      latestTrack.onended!();
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(2);
+      call.end("user");
+      complete({ getAudioTracks: () => [late], getTracks: () => [late] } as unknown as MediaStream);
+      finish("late result");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(late.stop).toHaveBeenCalledOnce();
+      expect(onPhase.mock.calls).toEqual([["listening"], ["thinking"], ["reconnecting"]]);
+      expect(reply).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    } finally { call.end(); vi.useRealTimers(); }
+  });
+
+  it("ends a disconnected call after three failed replacements and never resumes a dead mic", async () => {
+    const onPhase = vi.fn(), onError = vi.fn();
+    const call = await startVoiceCall({ onPhase, transcribe: vi.fn(), reply: vi.fn(), onError });
+    vi.useFakeTimers();
+    try {
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValue(new Error("No microphone"));
+      latestTrack.onended!();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(4);
+      expect(onPhase.mock.calls).toEqual([["listening"], ["reconnecting"]]);
+      expect(onError).toHaveBeenCalledWith(expect.stringContaining("重连失败"), "ended");
+    } finally { call.end(); vi.useRealTimers(); }
   });
 
   it("prompts for another turn without reuploading constant mic offset after an empty final", async () => {

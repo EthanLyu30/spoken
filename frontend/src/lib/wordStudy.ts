@@ -1,4 +1,4 @@
-import type { Word } from "./api";
+import type { StudyQuery, Word } from "./api";
 import { practiceDraftOwner, readDraft, removeDraft, writeDraft } from "./practiceDraft";
 import { createPracticeId } from "./sessionSave";
 import { awaitingLearning, dueTime } from "./wordLibrary";
@@ -8,7 +8,10 @@ export const studyKinds = ["learn", "due", "early"] as const;
 export type StudyKind = typeof studyKinds[number];
 type CardRef = Pick<Word, "id" | "created_at" | "last_reviewed">;
 type StudyDraft = { id: string; kind: StudyKind; mode: ReviewMode; cards: CardRef[]; secondTry: boolean };
-export type StudyDeck = Omit<StudyDraft, "cards"> & { owner: string; words: Word[]; remaining: Word[] };
+export type StudyDeck = Omit<StudyDraft, "cards"> & {
+  owner: string; words: Word[]; remaining: Word[];
+  next?: { query: StudyQuery; count: number };
+};
 function bookmarkKey(owner: string, kind: StudyKind) {
   // Finish an existing single bookmark in place. Each other activity gets
   // its own key, so advancing one tab cannot overwrite another activity.
@@ -49,13 +52,24 @@ export function remainingCards(cards: CardRef[], words: Word[], kind: StudyKind,
   return remaining;
 }
 
-export function readStudyPosition(words: Word[], now: number, kind: StudyKind) {
+function savedGroup(kind: StudyKind) {
   const owner = practiceDraftOwner();
   if (!owner) return null;
   const draft = readDraft(bookmarkKey(owner, kind)) as StudyDraft | null;
   if (!draft || draft.kind !== kind || typeof draft.id !== "string" || typeof draft.secondTry !== "boolean" ||
       (draft.mode !== "translate" && draft.mode !== "flip" && draft.mode !== "cloze") ||
       !Array.isArray(draft.cards) || !draft.cards.length || draft.cards.length > 20) return null;
+  return draft;
+}
+
+export function studyBookmarkIds() {
+  return studyKinds.flatMap(kind => savedGroup(kind)?.cards.map(card => card?.id) ?? [])
+    .filter(id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647);
+}
+
+export function readStudyPosition(words: Word[], now: number, kind: StudyKind) {
+  const draft = savedGroup(kind);
+  if (!draft) return null;
   const pool = remainingCards(draft.cards, words, draft.kind, now);
   if (!pool.length) return null;
   return { pool, kind: draft.kind, mode: draft.mode, secondTry: draft.secondTry && draft.cards[0]?.id === pool[0].id };

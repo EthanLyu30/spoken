@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
-const api = vi.hoisted(() => ({ getSession: vi.fn(), getStats: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), getWords: vi.fn(), postTurnCorrection: vi.fn(), setCorrectionPractice: vi.fn() }));
+const api = vi.hoisted(() => ({ getSession: vi.fn(), getStats: vi.fn(), postFeedback: vi.fn(), postSession: vi.fn(), getWords: vi.fn(), lookupWords: vi.fn(), deleteWord: vi.fn(), postTurnCorrection: vi.fn(), setCorrectionPractice: vi.fn() }));
 vi.mock("../lib/api", () => api);
 vi.mock("../components/Buddy", () => ({ Buddy: () => null }));
 vi.mock("../components/dictionary/InteractiveEnglishText", () => ({ InteractiveEnglishText: ({ text }: { text: string }) => <span>{text}</span> }));
@@ -189,6 +189,26 @@ it("counts a saved phrase only in the learner's own words", async () => {
     { role: "user", content: "A latte for the team." }], "expression-" + sequence, [], null, "tea");
   mount();
   expect(await screen.findByText("这次还没用到原表达")).toBeVisible();
+});
+
+it("checks all report phrases in one batch and only removes the matching scene's copy", async () => {
+  const cafe = { id: 31, text: "to go", scenario_id: "cafe", kind: "phrase", meaning: "外带",
+    example: "", mastered: false, created_at: "2026-10-10" };
+  const hotel = { ...cafe, id: 7, scenario_id: "hotel" };
+  api.postFeedback.mockResolvedValueOnce({ ...feedback, phrases: [
+    { text: cafe.text, note: "外带" }, { text: "black coffee", note: "黑咖啡" },
+  ] });
+  api.lookupWords.mockResolvedValueOnce([hotel, cafe, { ...hotel, id: 8, text: "black coffee" }]);
+  mount();
+  const saved = await screen.findByRole("button", { name: "已收藏 ✓" });
+  expect(api.lookupWords).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ texts: ["to go", "black coffee"] }), expect.any(AbortSignal),
+  );
+  expect(api.getWords).not.toHaveBeenCalled();
+  expect(screen.getByRole("link", { name: "在生词本管理" })).toBeVisible();
+  await userEvent.click(saved);
+  expect(api.deleteWord).toHaveBeenCalledExactlyOnceWith(cafe);
+  expect(screen.getAllByRole("link", { name: "在生词本管理" })).toHaveLength(2);
 });
 
 it("keeps a marked learner sentence in the report and saved session even when the AI lists no fixes", async () => {

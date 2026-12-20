@@ -76,21 +76,25 @@ export function saveConversationDraft(scope: ConversationScope, draft: Conversat
 const pending = new Map<string, Promise<void>>();
 export const pendingConversationSave = (practiceId: string) => pending.get(practiceId);
 
+export function settleSubmittedDraft(scope: ConversationScope, practiceId: string) {
+  const current = readConversationDraft(scope, practiceId);
+  if (!current?.submitted) return;
+  if (current.input.trim()) {
+    saveConversationDraft(scope, {
+      practiceId: createPracticeId(), input: current.input, inputMode: "text", messages: [], marked: [],
+      practiceExpression: current.practiceExpression,
+    });
+  }
+  clearConversationDraft(scope, practiceId);
+}
+
 export function trackConversationSave(
   scope: ConversationScope, draft: ConversationDraft, generation: number, request: Promise<unknown>,
 ) {
   const { practiceId } = draft;
   saveConversationDraft(scope, { ...draft, submitted: "background" });
   const task = request.then(() => {
-    const current = readConversationDraft(scope, practiceId);
-    if (generation !== getAuthGeneration() || !current) return;
-    if (current.input.trim()) {
-      saveConversationDraft(scope, {
-        practiceId: createPracticeId(), input: current.input, inputMode: "text", messages: [], marked: [],
-        practiceExpression: current.practiceExpression,
-      });
-    }
-    clearConversationDraft(scope, practiceId);
+    if (generation === getAuthGeneration()) settleSubmittedDraft(scope, practiceId);
   }, error => {
     if (isDeletedPractice(error)) clearConversationDraft(scope, practiceId);
   }).finally(() => pending.delete(practiceId));

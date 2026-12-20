@@ -1,5 +1,5 @@
 import { getScenario } from "../data/scenarios";
-import type { Word } from "./api";
+import type { Word, WordPage } from "./api";
 import { familiarityOf, isLearningWord, reviewDueAt, reviewModeForWord, type ReviewMode } from "./wordReview";
 
 export const unclassified = "未分类";
@@ -10,15 +10,21 @@ export const awaitingLearning = (word: Word) => !word.mastered && isLearningWord
 export const dueTime = (word: Word) => reviewDueAt(word.due_at)?.getTime() ?? 0;
 export const searchTerm = (text: string) => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
-export function indexLibrary(words: Word[], declaredTopics: string[]) {
+export function indexLibrary(words: Word[], declaredTopics: string[], page?: WordPage | null) {
   const all = words.filter(word => word.id > 0);
   const topicCounts = new Map<string, number>();
   const searchIndex = new Map<number, string>();
   const inferredTopics = new Set<string>();
+  for (const group of page?.topics ?? []) {
+    topicCounts.set(group.name, group.count);
+    if (group.inferred) inferredTopics.add(group.name);
+  }
   for (const word of all) {
     const topic = topicOf(word);
-    topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1);
-    if (!word.topic) inferredTopics.add(topic);
+    if (!page) {
+      topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1);
+      if (!word.topic) inferredTopics.add(topic);
+    }
     const scene = getScenario(word.scenario_id);
     const origin = word.source?.key === "daily" ? "每日金句" : word.source?.title;
     searchIndex.set(word.id, [word.text, word.meaning, word.example, word.review_translation, topic,
