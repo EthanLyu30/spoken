@@ -19,8 +19,9 @@ class UtteranceDouble {
   rate = 1; pitch = 1;
   voice: SpeechSynthesisVoice | null = null;
   onstart: (() => void) | null = null;
-  onend: (() => void) | null = null;
-  onerror: ((event?: { error?: string }) => void) | null = null;
+  onend: ((event?: { charIndex: number; elapsedTime?: number; timeStamp?: number }) => void) | null = null;
+  onboundary: (() => void) | null = null;
+  onerror: ((event?: { error?: string; charIndex?: number }) => void) | null = null;
   onpause: (() => void) | null = null;
   onresume: (() => void) | null = null;
   constructor(public text: string) {}
@@ -338,6 +339,126 @@ it("reports native startup failure without pretending another voice played", asy
   expect(q.status).toMatchObject({effectiveEngine:"browser",fallbackReason:"browser-start-failed",phase:"error"});expect(q.failed).toBe(true);
   expect(audios).toHaveLength(0);expect(mocks.fetchTtsUrl).not.toHaveBeenCalled();
 });
+
+const desktopEnglish = [
+  {name:"Microsoft Mark",voiceURI:"mark",lang:"en-US",localService:true},
+  {name:"Microsoft Zira",voiceURI:"zira",lang:"en-US",localService:true},
+] as SpeechSynthesisVoice[];
+
+it.each(["I'd like a latte, please.", "Can I pay by card?"])("rescues a silent system voice once for %s", async text => {
+  vi.useFakeTimers();
+  const [mark, zira] = desktopEnglish;
+  vi.spyOn(window.speechSynthesis, "getVoices").mockReturnValue([
+    mark, { ...mark, name:"Alias" }, { ...zira, lang:"zh-CN", voiceURI:"cn" },
+    { ...zira, lang:"en-GB", voiceURI:"gb" }, zira,
+  ]);
+  mocks.settings.browserVoiceURI = mark.voiceURI;
+  const reader = speakText(text, "cafe");
+  await vi.advanceTimersByTimeAsync(0);
+  const lateStart = utterances[0].onstart, lateEnd = utterances[0].onend;
+  utterances[0].onend?.({ charIndex: 0 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(utterances.map(u => [u.voice?.voiceURI, u.text])).toEqual([["mark", text], ["zira", text]]);
+  lateStart?.(); lateEnd?.();
+  expect(reader.status?.phase).toBe("preparing");
+  utterances[1].onstart?.(); utterances[1].onend?.();
+  await reader.done;
+  expect(reader.status).toMatchObject({ voice: zira.name, phase:"completed", fallbackReason:"browser-voice-unavailable" });
+  expect(mocks.settings.browserVoiceURI).toBe("mark");
+  expect(samples.filter(s=>s.operation==="speech.first_audio")).toHaveLength(1);
+  expect(samples.filter(s=>s.operation==="speech.complete")).toEqual([expect.objectContaining({
+    outcome:"ok", reason:"end_before_start", voice_type:"local", speech_fallback:"attempted", playback_started:true,
+  })]);
+});
+
+it.each(["voice-unavailable", "synthesis-failed", "timeout"])("changes an unavailable local voice on %s", async failure => {
+  vi.useFakeTimers();
+  vi.spyOn(window.speechSynthesis, "getVoices").mockReturnValue(desktopEnglish);
+  const reader = speakText("Can I pay by card?");
+  await vi.advanceTimersByTimeAsync(0);
+  if (failure !== "timeout") utterances[0].onerror?.({ error:failure });
+  await vi.advanceTimersByTimeAsync(failure === "timeout" ? 5000 : 0);
+  expect(utterances.map(u=>u.voice?.name)).toEqual(["Microsoft Mark", "Microsoft Zira"]);
+  utterances[1].onstart?.();utterances[1].onend?.();await reader.done;
+  expect(reader.failed).toBe(false);
+});
+
+it("limits a muted tab to one backup and never reports audio or success", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(window.speechSynthesis, "getVoices").mockReturnValue([
+    ...desktopEnglish, {...desktopEnglish[0], name:"David", voiceURI:"third"},
+  ]);
+  const reader = speakText("I'd like a latte, please.");
+  await vi.advanceTimersByTimeAsync(0);
+  utterances[0].onend?.(); await vi.advanceTimersByTimeAsync(0);
+  expect(utterances).toHaveLength(2);
+  utterances[1].onend?.(); await reader.done;
+  expect(utterances).toHaveLength(2);
+  expect(reader.failed).toBe(true);
+  expect(samples.some(s=>s.operation==="speech.first_audio")).toBe(false);
+  expect(samples.filter(s=>s.operation==="speech.complete")).toEqual([expect.objectContaining({
+    outcome:"error", playback_started:false, speech_fallback_failure:"end_before_start",
+  })]);
+});
+
+it("can use a second browser English voice if only online voices are available", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(window.speechSynthesis,"getVoices").mockReturnValue([
+    {name:"Ava Natural",voiceURI:"ava",lang:"en-US",localService:false},
+    {name:"Chinese",voiceURI:"zh",lang:"zh-CN",localService:true},
+    {name:"Jenny Natural",voiceURI:"jenny",lang:"en-US",localService:false},
+  ] as SpeechSynthesisVoice[]);
+  const reader=speakText("Can I pay by card?");
+  await vi.advanceTimersByTimeAsync(0);
+  utterances[0].onerror?.({error:"voice-unavailable"});
+  await vi.advanceTimersByTimeAsync(0);
+  expect(utterances.map(u=>u.voice?.voiceURI)).toEqual(["ava","jenny"]);
+  utterances[1].onstart?.();utterances[1].onend?.();await reader.done;
+  expect(reader.status).toMatchObject({phase:"completed",voice:"Jenny Natural",fallbackOnline:true});
+});
+
+it("does not silently turn an explicit local voice into online speech", async () => {
+  vi.useFakeTimers();
+  mocks.settings.browserVoiceURI="mark";
+  vi.spyOn(window.speechSynthesis,"getVoices").mockReturnValue([
+    desktopEnglish[0], {name:"Ava Natural",voiceURI:"ava",lang:"en-US",localService:false},
+  ] as SpeechSynthesisVoice[]);
+  const reader=speakText("Private phrase");
+  await vi.advanceTimersByTimeAsync(0);
+  utterances[0].onend?.();await vi.advanceTimersByTimeAsync(0);
+  expect(utterances).toHaveLength(1);
+  await reader.done;
+  expect(reader.failed).toBe(true);
+});
+
+it.each([1.9, 1900])("does not replay a late end with a reported speaking duration of %s", async elapsedTime => {
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout","performance"]});
+  vi.spyOn(window.speechSynthesis,"getVoices").mockReturnValue(desktopEnglish);
+  const reader = speakText("Can I pay by card?");
+  await vi.advanceTimersByTimeAsync(1900);
+  utterances[0].onend?.({charIndex:0, elapsedTime, timeStamp:performance.now()});
+  await vi.advanceTimersByTimeAsync(0);
+  expect(utterances).toHaveLength(1);
+  await reader.done;
+});
+
+it.each(["started", "boundary", "advanced", "partial-error", "stopped", "not-allowed", "canceled", "interrupted"])(
+  "does not repeat speech after %s even if Edge omits a callback", async state => {
+    vi.useFakeTimers();
+    vi.spyOn(window.speechSynthesis,"getVoices").mockReturnValue(desktopEnglish);
+    const reader = speakText("Can I pay by card?");
+    await vi.advanceTimersByTimeAsync(0);
+    const u=utterances[0];
+    if (state === "boundary") u.onboundary?.();
+    if (state === "started") u.onstart?.();
+    if (["not-allowed","canceled","interrupted"].includes(state)) u.onerror?.({error:state});
+    else if (state === "partial-error") u.onerror?.({error:"synthesis-failed", charIndex:5});
+    else u.onend?.({charIndex: state==="advanced" ? 5 : 0});
+    if (state === "stopped") reader.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(utterances).toHaveLength(1);
+    await reader.done;
+  });
 
 it.each(["end_before_start", "network", "startup_timeout"])("recovers an online voice's %s once through an available local English voice", async failure => {
   vi.useFakeTimers();

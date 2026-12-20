@@ -19,6 +19,8 @@ it("keeps playback status concise and hides the engine after a native failure", 
   expect(screen.getByRole("status")).not.toHaveTextContent("实际声音");
   act(()=>playback.update({phase:"error",fallbackReason:"browser-start-failed"}));
   expect(screen.getByRole("alert")).toHaveTextContent("朗读启动失败");
+  expect(screen.getByRole("alert")).toHaveTextContent("标签页");
+  expect(screen.getByRole("alert")).toHaveTextContent("静音");
   expect(screen.getByRole("alert")).not.toHaveTextContent("Google US English");
 });
 

@@ -139,6 +139,13 @@ async function deliverTiming(sample: { operation: Operation; outcome: string }, 
     } finally { deferredAsrRetries--; }
   }
   if (status !== 422 || sample.operation.startsWith("page.") || sample.operation === "mic.start") return;
+  // Earlier collectors only accept enhanced or remote as the original voice.
+  if (sample.operation === "speech.complete" && diagnostics.voice_type === "local") {
+    diagnostics = { ...diagnostics };
+    delete diagnostics.voice_type;
+    status = (await sendTiming(fetcher, { ...sample, ...diagnostics, ...(eventId ? { event_id: eventId } : {}) }))?.status;
+    if (status !== 422) return;
+  }
   const previousCompletion = Object.fromEntries(Object.entries(diagnostics).filter(([key]) => !SPEECH_FAILURE_DETAIL_FIELDS.has(key)));
   if (Object.keys(previousCompletion).length < Object.keys(diagnostics).length) {
     status = (await sendTiming(fetcher, { ...sample, ...previousCompletion, ...(eventId ? { event_id: eventId } : {}) }))?.status;
@@ -219,8 +226,9 @@ export function reportTiming(operation: Operation, durationMs: number, options: 
     if (typeof options.playback_started === "boolean") diagnostics.playback_started = options.playback_started;
     if (options.outcome === "error" && options.playback_started === false && VOICE_AVAILABILITY.includes(options.voice_availability!))
       diagnostics.voice_availability = options.voice_availability;
-    if (diagnostics.reason && ["enhanced", "remote"].includes(options.voice_type ?? "")) diagnostics.voice_type = options.voice_type;
     const completion = options.speechDiagnostics;
+    if (diagnostics.reason && (options.voice_type === "enhanced" || options.voice_type === "remote" ||
+      (options.voice_type === "local" && completion?.speech_fallback === "attempted"))) diagnostics.voice_type = options.voice_type;
     if (completion) {
       for (const key of Object.keys(SPEECH_COMPLETION_VALUES) as (keyof typeof SPEECH_COMPLETION_VALUES)[]) {
         const values: readonly string[] = SPEECH_COMPLETION_VALUES[key];

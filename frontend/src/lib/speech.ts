@@ -98,6 +98,24 @@ function pickBrowserVoice(voices: SpeechSynthesisVoice[], uri: string | null): S
     (voice.lang.toLowerCase() === "en-us" ? 10 : 0);
   return [...voices].sort((a, b) => score(b) - score(a))[0] ?? null;
 }
+
+/** Re-read the English list after a failure. Voice objects may be replaced
+ * during discovery. A selected device voice must not opt into online TTS. */
+function backupVoice(first: SpeechSynthesisVoice, settings: VoiceSettings) {
+  const locale = (v: SpeechSynthesisVoice) => v.lang.toLowerCase().replace("_", "-");
+  const allowOnline = settings.engine === "browser" && (!settings.browserVoiceURI || first.localService === false);
+  const candidates = listBrowserVoices().filter(v => {
+    if (!allowOnline && v.localService !== true) return false;
+    if (first.voiceURI && v.voiceURI) return first.voiceURI !== v.voiceURI;
+    return first.name !== v.name || locale(first) !== locale(v);
+  });
+  // Standard device voices first, then other local voices, then browser
+  // online voices. Prefer the original accent within a group.
+  const rank = (v: SpeechSynthesisVoice) =>
+    (v.localService === true ? (isEnhancedVoice(v) ? 2 : 4) : 0) + Number(locale(v) === locale(first));
+  return candidates.sort((a, b) => rank(b) - rank(a))[0];
+}
+
 function speakBrowser(text: string, settings: VoiceSettings, voice: SpeechSynthesisVoice, onStarted: () => void, onOutcome: (duration: number, diagnostic: NativeDiagnostic, outcome: "ok" | "error" | "cancelled") => void, onTerminal: (duration: number, diagnostic: NativeEndDiagnostic, outcome: "ok" | "error" | "cancelled") => void): Speaking & {readonly canRecoverStartup: boolean} {
   const synth = window.speechSynthesis;
   const utterance = new SpeechSynthesisUtterance(text);
@@ -107,6 +125,7 @@ function speakBrowser(text: string, settings: VoiceSettings, voice: SpeechSynthe
   utterance.pitch = 0.6 + ((settings.pitch ?? 50) / 100) * 0.9;
   let failed = false, finished = false, started = false;
   let recoverableStartup = false;
+  let progressObserved = false;
   let startupTimer = 0, completionTimer = 0;
   const attemptStartedAt = performance.now();
   const completionBudget = Math.max(60_000, text.length * 150 / utterance.rate);
@@ -154,6 +173,7 @@ function speakBrowser(text: string, settings: VoiceSettings, voice: SpeechSynthe
     window.clearTimeout(startupTimer);
     window.clearTimeout(completionTimer);
     utterance.onstart = utterance.onend = utterance.onerror = utterance.onpause = utterance.onresume = null;
+    utterance.onboundary = utterance.onmark = null;
     settle();
   };
   const cancelNative = () => {
@@ -163,7 +183,7 @@ function speakBrowser(text: string, settings: VoiceSettings, voice: SpeechSynthe
   const failStartup = (reason: NativeDiagnostic["reason"], error?: string) => {
     if (finished) return;
     failed = true;
-    recoverableStartup = !started && (reason === "end_before_start" || reason === "startup_timeout" ||
+    recoverableStartup = !started && !progressObserved && (reason === "end_before_start" || reason === "startup_timeout" ||
       (reason === "speech_error" && ["network", "synthesis-unavailable", "synthesis-failed", "voice-unavailable", "language-unavailable"].includes(error ?? "")));
     const stateAtEvent = state();
     cancelNative();
@@ -216,16 +236,25 @@ function speakBrowser(text: string, settings: VoiceSettings, voice: SpeechSynthe
     reportStart("started");
     onStarted();
   };
-  utterance.onpause = markPaused;
-  utterance.onresume = markResumed;
-  utterance.onend = () => {
+  // A missing start callback alone is not proof of silence. Never send the
+  // same text again if the engine has already progressed through it.
+  utterance.onboundary = utterance.onmark = () => { progressObserved = true; };
+  utterance.onpause = () => { progressObserved = true; markPaused(); };
+  utterance.onresume = () => { progressObserved = true; markResumed(); };
+  utterance.onend = event => {
     if (finished) return;
+    // Edge reports a small positive elapsedTime even on an immediate silent
+    // end. Use the event's creation time, not how late JS handled it. With
+    // a plausible duration and no start callback, prefer not to repeat.
+    const age = event?.timeStamp - (nativeRequestedAt ?? attemptStartedAt);
+    if (event?.charIndex > 0 || (event?.elapsedTime > 0 && age >= 250)) progressObserved = true;
     if (!started) { failStartup("end_before_start"); return; }
     const stateAtEvent = state();
     finish();
     reportTerminal("end", undefined, stateAtEvent);
   };
   utterance.onerror = event => {
+    if (event?.charIndex > 0) progressObserved = true;
     const error = event?.error ?? "unknown";
     if (error === "canceled" || error === "interrupted") {
       if (finished) return;
@@ -402,8 +431,7 @@ export function createSpeechQueue(_scenarioId?: string, interactionId = newInter
       playback.update({phase: "speaking"});
       didStart();
     };
-    // Do not count a failed initial voice as a dashboard error until we know
-    // whether the intentional local-English recovery succeeds.
+    // Report the initial failure on the playback result if a backup runs.
     const startup: {error?: [number, NativeDiagnostic, "error"]} = {};
     const captureStart = (duration: number, diagnostic: NativeDiagnostic, outcome: "ok" | "error" | "cancelled") => {
       if (outcome === "error") startup.error = [duration, diagnostic, "error"];
@@ -415,16 +443,14 @@ export function createSpeechQueue(_scenarioId?: string, interactionId = newInter
     active = first;
     await first.done;
     const flushStartError = () => { if (startup.error) reportNativeStart(...startup.error); };
-    // Enhanced voices can stall even when the browser reports them as local.
-    // Recover before the start callback, at most once per reply.
+    // Edge can end even a standard local voice without starting it. Bound
+    // recovery to one alternate per reply, before this segment has spoken.
     if (stopped) return {voice, failed: Boolean(first.failed)};
-    const canTryLocalVoice = voice.localService === false || isEnhancedVoice(voice);
-    if (!first.canRecoverStartup || !canTryLocalVoice || browserRecovery) {
+    if (!first.canRecoverStartup || browserRecovery) {
       flushStartError();
       return {voice, failed: Boolean(first.failed)};
     }
-    const localAlternatives = listBrowserVoices().filter(candidate => candidate.localService === true && candidate.voiceURI !== voice.voiceURI);
-    const fallback = localAlternatives.find(candidate => !isEnhancedVoice(candidate)) ?? localAlternatives[0];
+    const fallback = backupVoice(voice, settings);
     if (!fallback) {
       if (!speechDiagnostics.speech_fallback) speechDiagnostics.speech_fallback = "no_local_voice";
       flushStartError();
@@ -436,7 +462,9 @@ export function createSpeechQueue(_scenarioId?: string, interactionId = newInter
     fallbackVoiceURI = fallback.voiceURI;
     speechDiagnostics.speech_fallback = "attempted";
     failureStage = "native_start";
-    playback.update({phase: "preparing", voice: fallback.name, fallbackReason: "browser-voice-unavailable"});
+    playback.update({phase: "preparing", voice: fallback.name, fallbackReason: "browser-voice-unavailable",
+      fallbackOnline: fallback.localService !== true});
+    if (stopped) return {voice, failed: false};
     active = speakBrowser(text, settings, fallback, onStarted, reportFallbackStart, reportFallbackEnd);
     await active.done;
     return {voice: fallback, failed: Boolean(active.failed)};

@@ -51,7 +51,7 @@ const measurementLabels: Record<string, string> = {
   voice_recheck_ms: "音色重新检查耗时",
   voice_recheck_trigger: "音色重新检查结束方式",
   speech_failure_stage: "朗读失败阶段",
-  speech_fallback: "系统音色回退",
+  speech_fallback: "备用音色切换",
   speech_fallback_failure: "回退音色失败原因",
   speech_fallback_error_code: "回退音色错误码",
   asr_reason: "识别结果分类", provider_code: "供应商错误码",
@@ -93,7 +93,7 @@ const speechDiagnosticValues: Record<string, Record<string, string>> = {
   voice_discovery_trigger: voiceDiscoveryTriggers,
   voice_recheck_trigger: voiceDiscoveryTriggers,
   speech_failure_stage: speechFailureStages,
-  speech_fallback: { no_local_voice: "没有合适的系统英语音色", attempted: "已尝试系统英语音色" },
+  speech_fallback: { no_local_voice: "没有合适的备用英语音色", attempted: "已尝试备用英语音色" },
   speech_fallback_failure: speechFallbackFailures,
 };
 const names: Record<string, string> = {
@@ -735,8 +735,11 @@ function TraceDetail({ detail, onInspect, onClose }: { detail: AdminTrace; onIns
   const fallbackFailed = failed && diagnostic?.speech_fallback === "attempted";
   const fallbackFailure = typeof diagnostic?.speech_fallback_failure === "string"
     ? speechFallbackFailures[diagnostic.speech_fallback_failure] : undefined;
+  const earlyEnd = "浏览器在开始朗读前就返回了结束事件。请检查当前标签页是否静音。";
   const playbackDiagnosis = fallbackFailed
-    ? `切换到系统英语音色后，朗读仍然失败。${fallbackFailure ? `回退音色${fallbackFailure}。` : ""}`
+    ? `切换到备用英语音色后，朗读仍然失败。${diagnostic?.speech_fallback_failure === "end_before_start"
+      ? earlyEnd : fallbackFailure ? `回退音色${fallbackFailure}。` : ""}`
+    : failed && diagnostic?.reason === "end_before_start" ? earlyEnd
     : discoveryTimedOut ? `英语音色发现超时。${voiceAvailability ?? ""}` : voiceAvailability;
   const browserDiagnosis = asrReason ?? playbackDiagnosis ?? (speechFailure ? `失败发生在「${speechFailure}」。可查看下方参数和同一轮的调用记录。` : undefined) ?? (cancelled
     ? interrupted ? "浏览器语音引擎报告朗读被中断。触发来源未采集。" : "浏览器报告此任务已取消。触发来源未采集。"

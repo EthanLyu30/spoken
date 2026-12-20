@@ -11,6 +11,19 @@ it("reports layout shifts as unitless scores without retaining page content", ()
   expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({ operation: "page.cls", layout_shift: 0.125, duration_ms: 0 });
 });
 
+it("retries local recovery telemetry with the original ID and reason on an older collector", async () => {
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, {status:422}))
+    .mockResolvedValueOnce(new Response(null, {status:202}));
+  vi.stubGlobal("fetch", fetcher);
+  reportTiming("speech.complete", 1100, { engine:"browser", outcome:"ok", reason:"end_before_start",
+    playback_started:true, voice_type:"local", speechDiagnostics:{speech_fallback:"attempted"} });
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  const [first, second] = fetcher.mock.calls.map(([, init]) => JSON.parse(init.body));
+  expect(first.voice_type).toBe("local");
+  expect(second).not.toHaveProperty("voice_type");
+  expect(second).toMatchObject({event_id:first.event_id, reason:"end_before_start", speech_fallback:"attempted", playback_started:true});
+});
+
 it("keeps the playback flag and event ID if an older API rejects voice availability", async () => {
   const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, {status: 422}))
     .mockResolvedValueOnce(new Response(null, {status: 202}));

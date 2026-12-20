@@ -664,6 +664,7 @@ it("shows empty measurements honestly and keeps business filters aligned", async
 it.each([
   [{voice_availability: "empty_list", voice_discovery_trigger: "deadline", speech_failure_stage: "voice_discovery"}, /英语音色发现超时/],
   [{speech_fallback: "attempted", speech_fallback_failure: "native_error", speech_failure_stage: "native_end"}, /回退音色播放过程中报错/],
+  [{reason: "end_before_start", speech_fallback: "attempted", speech_fallback_failure: "end_before_start"}, /检查.*标签页.*静音/],
 ])("shows the playback failure cause in the trace summary", async (attributes, message) => {
   const failure = { ...trace, source: "browser", operation: "speech.complete", outcome: "error",
     spans: [{ ...trace.spans[0], name: "speech.complete", outcome: "error", attributes }] };

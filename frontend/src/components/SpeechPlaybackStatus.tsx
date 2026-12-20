@@ -13,13 +13,14 @@ function PlaybackMessage({ playback }: { playback: SpeechPlayback }) {
       return <p>朗读暂时不可用，浏览器尚未提供英语音色。请在设备的语音设置中添加英语音色，或在个人页的「语音设置」中选择「本地 AI 语音」。</p>;
     }
     if (playback.fallbackReason === "browser-start-failed") {
-      return <p>朗读启动失败。请再次点击朗读重试，或在语音设置中更换英语音色。</p>;
+      return <p>朗读启动失败。请检查标签页是否静音，再点击朗读重试。仍无声可在语音设置中更换英语音色。</p>;
     }
     return <p>朗读暂时不可用，可继续文字练习。</p>;
   }
   if (playback.fallbackReason === "browser-voice-unavailable") {
-    if (playback.phase === "preparing") return <p>原音色暂时不可用，正在准备系统英语音色…</p>;
-    return <p>{playback.phase === "completed" ? "本次已使用系统英语音色朗读。" : "原音色暂时不可用，正在使用系统英语音色朗读…"}</p>;
+    const label = playback.fallbackOnline ? "备用在线英语音色" : "系统英语音色";
+    if (playback.phase === "preparing") return <p>原音色暂时不可用，正在准备{label}…</p>;
+    return <p>{playback.phase === "completed" ? `本次已使用${label}朗读。` : `原音色暂时不可用，正在使用${label}朗读…`}</p>;
   }
   if (playback.phase === "preparing") return <p>正在准备朗读…</p>;
   if (playback.phase === "speaking") return <p>正在朗读…</p>;

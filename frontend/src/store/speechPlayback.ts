@@ -6,6 +6,7 @@ export interface SpeechPlayback {
   requestedEngine: VoiceEngine;
   effectiveEngine: "browser" | "local" | null;
   voice: string | null;
+  fallbackOnline?: boolean;
   phase: "waiting" | "preparing" | "speaking" | "completed" | "cancelled" | "error";
   fallbackReason: "browser-unavailable" | "browser-unsupported" | "browser-start-failed" | "browser-voice-unavailable" | "local-unavailable" | null;
 }
