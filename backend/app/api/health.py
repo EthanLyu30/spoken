@@ -16,6 +16,7 @@ from sqlalchemy import text
 
 from app import db as database
 from app.core.config import get_settings
+from app.core.observability import current_release
 from app.db import SessionLocal
 
 router = APIRouter(tags=["health"])
@@ -121,7 +122,7 @@ async def _check_database(deadline: float, postgres: bool) -> bool:
 @router.get("/ready")
 async def ready(request: Request, response: Response) -> dict:
     """Run a real database round trip within the host's health-check deadline."""
-    headers = {"Cache-Control": "no-store"}
+    headers = {"Cache-Control": "no-store", "X-Spoken-Release": current_release()}
     response.headers.update(headers)
     state = request.app.state
     probe = getattr(state, "readiness_probe", None)

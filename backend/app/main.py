@@ -1,6 +1,7 @@
 """FastAPI application entrypoint.
 
 Run locally with:
+    python -m app.migrate upgrade
     uvicorn app.main:app --reload
 """
 
@@ -42,7 +43,9 @@ from app.api import (
     words,
 )
 from app.core.config import get_settings
-from app.db import SessionLocal, init_db
+from app import db
+from app.db import SessionLocal
+from app.migrate import check as check_schema
 
 settings = get_settings()
 
@@ -102,6 +105,8 @@ async def _stop_warmer(task: asyncio.Task) -> None:
 @asynccontextmanager
 async def lifespan(application):
     try:
+        # Refuse traffic before starting any background jobs on an old schema.
+        await asyncio.to_thread(check_schema, db.engine)
         async with AsyncExitStack() as resources:
             application.state.deepseek_http = await resources.enter_async_context(create_http_client())
             await asyncio.to_thread(configured_bootstrap_admin)
@@ -160,7 +165,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Trace-Id", "Server-Timing", "Retry-After", "X-Telemetry-Stored"],
+    expose_headers=["X-Trace-Id", "Server-Timing", "Retry-After", "X-Telemetry-Stored", "X-Spoken-Release"],
     max_age=86_400,
 )
 
@@ -229,9 +234,6 @@ app.include_router(admin.router, prefix="/api")
 app.include_router(telemetry.router, prefix="/api")
 app.include_router(product_feedback.router, prefix="/api")
 app.include_router(product_feedback.admin, prefix="/api")
-
-# Create database tables (idempotent).
-init_db()
 
 
 @app.get("/")

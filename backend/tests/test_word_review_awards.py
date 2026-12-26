@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.orm import Session
 
-from app import db as database
 from app.db import Base, SessionLocal
+from app.migrate import upgrade
 from app.models.progress import EarnedBadge, LearningEvent
 from app.models.word import WordEntry
 from app.services import progress, users, words
@@ -114,7 +114,7 @@ def test_tenth_distinct_expression_awarded_once_for_concurrent_reviews_of_reused
         assert len(events) == 10
 
 
-def test_existing_sqlite_owner_and_events_survive_repeat_initialization(monkeypatch):
+def test_existing_sqlite_owner_and_events_survive_repeat_upgrade():
     engine = create_engine("sqlite://")
     try:
         with engine.begin() as conn:
@@ -126,10 +126,8 @@ def test_existing_sqlite_owner_and_events_survive_repeat_initialization(monkeypa
                 kind VARCHAR(24), score FLOAT, word_text VARCHAR(600))""")
             conn.exec_driver_sql("""INSERT INTO learning_events(event_key, client_id, event_type, source_id, word_text)
                 VALUES ('old', 'legacy', 'word_reviewed', 1, 'old expression')""")
-        monkeypatch.setattr(database, "engine", engine)
-        monkeypatch.setattr(database, "_url", str(engine.url))
-        database.init_db()
-        database.init_db()
+        upgrade(engine)
+        upgrade(engine)
         with Session(engine, expire_on_commit=False) as db:
             entry = words.create_word(db, "legacy", "new expression", "", "", "")
             words.review_word(db, entry, True)

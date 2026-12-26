@@ -18,11 +18,20 @@ from app.core.config import get_settings
 from app.core.deps import authenticated_user, get_optional_client_id
 from app.db import get_db
 from app.services.monitoring import record_visit
+from app.services.telemetry import Receipt
 
 router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 _rates = OrderedDict()
 # The browser queues for 24 hours. Allow a small margin for clock skew and transit.
 _MAX_ASR_AGE_MS = (24 * 60 + 5) * 60_000
+
+
+def _discarded(request: Request) -> Response:
+    # Older outboxes only stop retrying on Stored: 1 or a terminal rejection.
+    # A deliberate discard must never be acknowledged as a queryable record.
+    understands_discard = request.headers.get("accept") == "application/vnd.spoken.telemetry-receipt.v2"
+    return Response(status_code=202 if understands_discard else 400,
+                    headers={"X-Telemetry-Stored": "discarded"})
 
 
 @router.post('/visit', status_code=204)
@@ -74,8 +83,10 @@ async def client_timing(request: Request):
     except ValidationError:
         raise HTTPException(status_code=422, detail="Invalid telemetry payload") from None
     durable = event.durable_asr
+    if not get_settings().telemetry_enabled:
+        return _discarded(request) if durable else Response(status_code=202)
     sink = getattr(request.app.state, "telemetry_sink", None)
-    if not sink and durable and get_settings().telemetry_enabled:
+    if not sink and durable:
         raise HTTPException(status_code=503, detail="Telemetry collector unavailable")
     if sink:
         diagnostics = event.model_dump(include=SINK_DIAGNOSTIC_FIELDS, exclude_none=True)
@@ -107,9 +118,12 @@ async def client_timing(request: Request):
                  "duration_ms": event.duration_ms, "outcome": event.outcome, "attributes": {"engine": event.engine, "transport": event.transport, **diagnostics}}
             ])}
         if durable:
-            if not await sink.submit_persisted(record):
-                raise HTTPException(status_code=503, detail="Telemetry write not confirmed")
-            return Response(status_code=202, headers={"X-Telemetry-Stored": "1"})
+            receipt = await sink.submit_persisted(record)
+            if receipt is Receipt.STORED:
+                return Response(status_code=202, headers={"X-Telemetry-Stored": "1"})
+            if receipt is Receipt.DISCARDED:
+                return _discarded(request)
+            raise HTTPException(status_code=503, detail="Telemetry write not confirmed")
         if sink.submit(record) is False:
             raise HTTPException(status_code=503, detail="Telemetry collector busy")
     return Response(status_code=202)

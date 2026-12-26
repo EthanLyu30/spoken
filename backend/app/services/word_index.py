@@ -3,11 +3,12 @@
 import re
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import nullcontext
 from unicodedata import normalize
 
 from pydantic_core import SchemaValidator, core_schema
 from sqlalchemy import Boolean, case, false, func, literal_column, or_, select, true
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 from app.data.scenarios import SCENARIOS
@@ -175,17 +176,17 @@ def compute_review_mask(values: Mapping) -> int:
 
 def review_mask(db: Session):
     # During a rolling deploy an old worker can still insert NULL. Use the
-    # nonempty text fallback until the next startup or prompt edit.
+    # nonempty text fallback until the next backfill or prompt edit.
     return func.coalesce(WordEntry.review_mask, 1)
 
 
-def backfill_review_masks(engine: Engine) -> None:
-    """Lock one bounded batch at a time and resume any interrupted upgrade."""
+def backfill_review_masks(bind: Engine | Connection) -> None:
+    """Bound batch sizes and honor an enclosing migration transaction."""
     words = WordEntry.__table__
     batch_size = 128
     after = None
     while True:
-        with engine.begin() as connection:
+        with (bind.begin() if isinstance(bind, Engine) else nullcontext(bind)) as connection:
             if connection.dialect.name == "sqlite" and not connection.connection.dbapi_connection.in_transaction:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             query = select(words.c.id, *(words.c[name] for name in REVIEW_FIELDS)).where(words.c.review_mask.is_(None))

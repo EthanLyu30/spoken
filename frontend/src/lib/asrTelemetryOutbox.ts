@@ -103,8 +103,9 @@ export function createAsrTimingOutbox(send: Send) {
     const isReplay = !firstAttempts.delete(entry.key);
     const response = await send({ ...entry.payload, occurred_at_ms: entry.createdAt, is_replay: isReplay }).catch(() => undefined);
     try {
-      // A rollout can leave a server that does not yet accept the current payload.
-      if ((response?.ok && response.headers.get("X-Telemetry-Stored") === "1") ||
+      // Both decisions are final. An older collector's queue-only 202 is not.
+      const receipt = response?.headers.get("X-Telemetry-Stored");
+      if ((response?.ok && (receipt === "1" || receipt === "discarded")) ||
           [400, 413].includes(response?.status ?? 0)) {
         storage.removeItem(entry.key);
         retryDelay = INITIAL_RETRY_MS;

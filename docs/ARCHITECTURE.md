@@ -70,6 +70,7 @@ app/
 │   ├── turn_correction.py  # 单回合结构化纠错
 │   ├── dictionary.py       # 词典查询与有界 TTL LRU
 │   └── xf_*.py             # 讯飞 ASR / ISE 与鉴权
+├── migrate.py              # 独立 Alembic 迁移入口和版本检查
 ├── models/                 # SQLAlchemy ORM（User / Session / Practice / Word）
 └── schemas/                # Pydantic 请求/响应模型
 ```
@@ -87,10 +88,17 @@ src/
 ├── components/             # 通用组件（录音按钮、字幕、评分卡、雷达图）
 │   ├── TurnCorrectionCard.tsx
 │   └── dictionary/         # 可交互英文文本、桌面卡片 / 移动端底部抽屉
+├── hooks/useConversation*  # 会话协调、回合状态、语音生命周期、保存与草稿
 ├── store/                  # Zustand：认证、会话、声音、生词
 └── lib/                    # API、录音、流式 ASR、通话、词典与朗读解析
+    ├── api.ts              # 对外兼容入口
+    ├── api/                # 账号、游客、对话、评分、学习进度、词库等领域请求
     └── localSpeech/        # Worker、模型调度、缓存、性能门控与音频转换
 ```
+
+领域请求沿用同一个 HTTP 客户端、身份变更检查和保存队列。游客历史的补交始终使用原游客身份。首页的今日学习计划复用按身份、学习日和进度版本隔离的短时读取缓存；手动刷新和写入失效后重新读取。首页等待业务响应 1.2 秒，仍未确认连接时再单独探测健康检查。
+
+应用启动前通过[版本迁移](../backend/migrations/README.md)准备表结构，启动阶段只核对版本。生产部署顺序、平台配置与回退见[发布说明](RELEASE.md)。前端执行 `npm run build -- --manifest` 后可运行 `npm run check:bundle` 校验入口静态依赖。首屏 JS 上限为 gzip 后 144 KiB，CSS 为 26 KiB。预算覆盖入口和递归静态导入，按文件去重，不含懒加载、图片、字体和接口响应。
 
 ## 5. 实时对话数据流（一次用户回合）
 

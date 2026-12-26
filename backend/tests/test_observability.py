@@ -280,11 +280,12 @@ def test_shared_browser_diagnostic_fields_reach_the_sink_by_operation():
 
 def test_empty_asr_accepts_bounded_signal_statistics_only_for_unrecognized_audio(monkeypatch):
     from types import SimpleNamespace
+    from app.services.telemetry import Receipt
     records = []
 
     async def store(record):
         records.append(record)
-        return True
+        return Receipt.STORED
 
     monkeypatch.setattr(app.state, "telemetry_sink",
                         SimpleNamespace(submit=records.append, submit_persisted=store), raising=False)
@@ -405,6 +406,7 @@ def test_shutdown_sentinel_is_not_written_as_a_record(monkeypatch):
     def store(rows):
         assert all(isinstance(row, dict) for row in rows)
         captured.extend(rows)
+        return [telemetry.Receipt.STORED] * len(rows)
     monkeypatch.setattr(telemetry, 'persist_batch', store)
     async def run():
         sink = telemetry.TelemetrySink(capacity=2)

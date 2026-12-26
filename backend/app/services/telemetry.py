@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 import json
 import logging
 import math
 import hashlib
 from statistics import median
+from time import perf_counter
+from typing import NamedTuple
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -23,7 +27,15 @@ from app.models.user import User
 
 
 TEST_RETENTION_DIVISOR = 10
+MAX_BATCH_SIZE = 100
 FEEDBACK_POOL_OPERATION = "GET /api/product-feedback/pilot"
+
+
+class Receipt(StrEnum):
+    STORED = "stored"
+    DISCARDED = "discarded"
+    FAILED = "failed"
+
 
 def is_admin(db: Session, user_id: int) -> bool:
     return db.get(AdminAccount, user_id) is not None
@@ -96,22 +108,37 @@ def retained_sources(db):
     return sources
 
 
-def _trim_trace_partition(db, source, *, marked: bool, limit: int) -> None:
+def _oldest_excess(source, *, marked: bool, excess: int):
     record = TelemetryRecord
     test_scope = record.test_run_id.is_not(None) if marked else record.test_run_id.is_(None)
-    partition = (record.source == source, test_scope)
-    first_excess = (select(record.id).where(*partition)
-                    .order_by(record.id.desc()).offset(limit).limit(1).scalar_subquery())
-    db.execute(delete(record).where(*partition, record.id <= first_excess).execution_options(synchronize_session=False))
+    ids = select(record.id).where(record.source == source, test_scope).order_by(record.id).limit(excess)
+    return delete(record).where(record.id.in_(ids))
 
 
-def _prune_traces(db, now) -> None:
+def _lock_writer(db) -> None:
     if db.get_bind().dialect.name == "postgresql":
-        # Serialize capacity pruning through commit across writers and cleanup.
+        # Serialize batches that may replay the same keys in opposite orders.
+        db.connection().exec_driver_sql("SELECT pg_advisory_xact_lock(783461905)")
+
+
+def _prune_traces(db, now, *, inserted: set[str] | None = None) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        # Older workers insert before taking this lock. Taking it earlier
+        # would deadlock a replay waiting on their uncommitted unique key.
+        # Idle cleanup shares only this lock with the writers.
         db.connection().exec_driver_sql("SELECT pg_advisory_xact_lock(783461903)")
     record = TelemetryRecord
+
+    def prune(statement):
+        statement = statement.execution_options(synchronize_session=False)
+        if inserted:
+            # Reconcile within this transaction, without a query per receipt.
+            inserted.difference_update(db.scalars(statement.returning(record.trace_id)))
+        else:
+            db.execute(statement)
+
     cutoff = now - timedelta(days=get_settings().telemetry_retention_days)
-    db.execute(delete(record).where(record.started_at < cutoff))
+    prune(delete(record).where(record.started_at < cutoff))
     counts = {source: (total, tests) for source, total, tests in db.execute(
         select(record.source, func.count(), func.count(record.test_run_id)).group_by(record.source)
     )}
@@ -120,18 +147,67 @@ def _prune_traces(db, now) -> None:
         unmarked = total - tests
         test_limit = min(budget // TEST_RETENTION_DIVISOR, max(0, budget - unmarked))
         if tests > test_limit:
-            _trim_trace_partition(db, source, marked=True, limit=test_limit)
+            prune(_oldest_excess(source, marked=True, excess=tests - test_limit))
         if unmarked > budget:
-            _trim_trace_partition(db, source, marked=False, limit=budget)
+            prune(_oldest_excess(source, marked=False, excess=unmarked - budget))
 
 
-def persist_batch(records: list[dict]) -> None:
+# Normalize optional keys so an interleaved browser/server batch uses one
+# ordered insert. Grouping by shape would change which records survive.
+_TRACE_DEFAULTS = {c.name: None for c in TelemetryRecord.__table__.columns if c.nullable}
+_TRACE_DEFAULTS.update(source="server", release="unknown", spans_json="[]")
+
+
+def _replay_receipts(db, records: list[dict]) -> list[Receipt]:
+    from sqlalchemy import case
+
+    # Retries can have different receipt times, replay flags and span IDs.
+    # A collision in a different scope is not a receipt for the caller.
+    record = TelemetryRecord
+    identity = (record.source, record.test_run_id, record.interaction_id, record.guest_subject_hash,
+                record.release, record.operation, record.outcome, record.model, record.duration_ms)
+
+    def signature(row):
+        fields = tuple(row[field.key] for field in identity)
+        if row["source"] != "browser":
+            return fields
+        diagnostics = []
+        for span in _read_spans(row["spans_json"]):
+            if isinstance(span, dict) and isinstance(span.get("attributes"), dict):
+                # The effective test run is already compared above, whether
+                # supplied via the request header or the browser payload.
+                attributes = span["attributes"]
+                attributes.pop("test_run_id", None)
+                diagnostics.append((span.get("name"), attributes))
+        return (*fields, diagnostics)
+
+    ids = {row["trace_id"] for row in records}
+    spans = case((record.source == "browser", record.spans_json)).label("spans_json")
+    retained = {row["trace_id"]: signature(row) for row in db.execute(
+        select(record.trace_id, *identity, spans).where(record.trace_id.in_(ids))
+    ).mappings()}
+    return [Receipt.STORED if retained.get(row["trace_id"]) == signature(row)
+            else Receipt.DISCARDED for row in records]
+
+
+def persist_batch(records: list[dict]) -> list[Receipt]:
+    """Report each input's state at commit, including same-batch evictions."""
     with SessionLocal() as db:
+        inserted = set()
         if records:
+            _lock_writer(db)
             insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-            db.execute(insert(TelemetryRecord).on_conflict_do_nothing(index_elements=["trace_id"]), records)
-        _prune_traces(db, datetime.now(timezone.utc).replace(tzinfo=None))
+            table = TelemetryRecord.__table__
+            records = [_TRACE_DEFAULTS | row for row in records]
+            statement = insert(table).on_conflict_do_nothing(index_elements=["trace_id"]).returning(table.c.trace_id)
+            inserted.update(db.scalars(statement, records))
+        has_replay = len(inserted) != len(records)
+        _prune_traces(db, datetime.now(timezone.utc).replace(tzinfo=None), inserted=inserted)
+        results = _replay_receipts(db, records) if has_replay else [
+            Receipt.STORED if row["trace_id"] in inserted else Receipt.DISCARDED for row in records
+        ]
         db.commit()
+        return results
 
 
 def cleanup_retained_data():
@@ -181,34 +257,57 @@ class RetentionWorker:
                 self.worker.cancel()
 
 
+class _PendingTrace(NamedTuple):
+    record: dict
+    receipt: asyncio.Future[Receipt] | None
+    enqueued_at: float
+
+
 class TelemetrySink:
     def __init__(self, capacity=1000):
-        self.queue: asyncio.Queue[tuple[dict, asyncio.Future[bool] | None] | None] = asyncio.Queue(maxsize=capacity)
+        self.queue: asyncio.Queue[_PendingTrace | None] = asyncio.Queue(maxsize=capacity)
         self.dropped = 0
         self.write_errors = 0
+        self._started_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        self._discarded = 0
+        self._queue_full = 0
+        self._batches = 0
+        self._queue_wait_ms = deque(maxlen=256)
+        self._batch_write_ms = deque(maxlen=256)
         self.closed = False
         self.worker = asyncio.create_task(self._run())
 
-    def submit(self, record: dict, *, receipt: asyncio.Future[bool] | None = None) -> bool:
+    def metrics(self) -> dict:
+        """Process-local counts and bounded latency samples, independent of trace filters."""
+        return {
+            "started_at": self._started_at,
+            "discarded_since_restart": self._discarded,
+            "queue_full_since_restart": self._queue_full,
+            "batches_since_restart": self._batches,
+            "queue_wait_ms": percentiles(tuple(self._queue_wait_ms)),
+            "batch_write_ms": percentiles(tuple(self._batch_write_ms)),
+        }
+
+    def submit(self, record: dict, *, receipt: asyncio.Future[Receipt] | None = None) -> bool:
         if self.closed:
             self.dropped += 1
             return False
         try:
-            self.queue.put_nowait((record, receipt))
+            self.queue.put_nowait(_PendingTrace(record, receipt, perf_counter()))
             return True
         except asyncio.QueueFull:
+            self._queue_full += 1
             self.dropped += 1
             return False
 
-    async def submit_persisted(self, record: dict) -> bool:
-        """Acknowledge only after the batch commits, including idempotent replays."""
+    async def submit_persisted(self, record: dict) -> Receipt:
         receipt = asyncio.get_running_loop().create_future()
         if not self.submit(record, receipt=receipt):
-            return False
+            return Receipt.FAILED
         try:
             return await asyncio.wait_for(receipt, timeout=6)
         except TimeoutError:
-            return False
+            return Receipt.FAILED
 
     async def _run(self):
         while True:
@@ -218,25 +317,36 @@ class TelemetrySink:
                 break
             batch = [item]
             stopping = False
-            while len(batch) < 100 and not self.queue.empty():
+            # Give ready producers one turn to join an isolated best-effort
+            # write. Receipts, existing backlogs and shutdown never wait on a timer.
+            if item.receipt is None and self.queue.empty() and not self.closed:
+                await asyncio.sleep(0)
+            while len(batch) < MAX_BATCH_SIZE and not self.queue.empty():
                 next_item = self.queue.get_nowait()
                 if next_item is None:
                     self.queue.task_done()
                     stopping = True
                     break
                 batch.append(next_item)
-            stored = False
+            start = perf_counter()
+            self._queue_wait_ms.extend(round((start - item.enqueued_at) * 1000, 3) for item in batch)
+            receipts = [Receipt.FAILED] * len(batch)
             try:
-                await asyncio.to_thread(persist_batch, [record for record, _ in batch])
-                stored = True
+                committed = await asyncio.to_thread(persist_batch, [item.record for item in batch])
+                if len(committed) != len(batch):
+                    raise RuntimeError("Incomplete telemetry receipts")
+                receipts = committed
+                self._discarded += receipts.count(Receipt.DISCARDED)
             except Exception as exc:
                 self.dropped += len(batch)
                 self.write_errors += 1
                 logging.getLogger(__name__).warning("Telemetry write failed: %s", type(exc).__name__)
             finally:
-                for _, receipt in batch:
-                    if receipt is not None and not receipt.done():
-                        receipt.set_result(stored)
+                self._batches += 1
+                self._batch_write_ms.append(round((perf_counter() - start) * 1000, 3))
+                for item, result in zip(batch, receipts, strict=True):
+                    if item.receipt is not None and not item.receipt.done():
+                        item.receipt.set_result(result)
                     self.queue.task_done()
             if stopping:
                 break
@@ -303,6 +413,9 @@ def _read_spans(raw):
 
 def experience_summary(db, *, hours, release=None, server_release=None, browser_release=None,
                        traffic="all", test_run_id=None):
+    from sqlalchemy import case
+    from app.services.voice_rounds import VOICE_EVENTS, RECOVERY_REASONS, VoiceRounds
+
     # A current-release view can span two independently deployed versions:
     # server-side model timing and browser-side playback timing. "__all" means
     # the caller knows that side's current version is unknown; it must not
@@ -319,32 +432,40 @@ def experience_summary(db, *, hours, release=None, server_release=None, browser_
     )))
     playback = dict(completed=0, failed=0, cancelled=0, classified=0, never_started=0,
                     recovered=0, recovery_failed=0, recovery_cancelled=0)
+    rounds = VoiceRounds()
     timings = ("chat.first_text", "chat.complete", "speech.request_to_audio")
-    for row in db.execute(select(TelemetryRecord.operation, TelemetryRecord.duration_ms,
-        TelemetryRecord.outcome, TelemetryRecord.spans_json).where(
+    # Keep one bounded browser scan. Only the recovery signals need JSON.
+    spans = case((TelemetryRecord.operation.in_(("speech.complete", "asr.attempt")),
+                  TelemetryRecord.spans_json)).label("spans_json")
+    for row in db.execute(select(TelemetryRecord.id, TelemetryRecord.trace_id,
+        TelemetryRecord.operation, TelemetryRecord.duration_ms, TelemetryRecord.outcome, spans,
+        TelemetryRecord.interaction_id, TelemetryRecord.release,
+        TelemetryRecord.test_run_id, TelemetryRecord.started_at).where(
         *conditions(hours=hours, source="browser", release=browser_release,
                     traffic=traffic, test_run_id=test_run_id),
-        TelemetryRecord.operation.in_((*timings, "speech.complete")),
-    )):
+        TelemetryRecord.operation.in_((*timings, *VOICE_EVENTS)),
+    ).execution_options(yield_per=256)):
+        attributes = next((span["attributes"] for span in _read_spans(row.spans_json)
+                           if isinstance(span, dict) and span.get("name") == row.operation
+                           and isinstance(span.get("attributes"), dict)), {}) if row.spans_json else {}
+        rounds.observe(row, attributes)
         if row.operation != "speech.complete":
-            if row.outcome == "ok":
+            if row.operation in timings and row.outcome == "ok":
                 stages[row.operation].append(row.duration_ms)
             continue
         result = {"ok": "completed", "error": "failed", "cancelled": "cancelled"}.get(row.outcome)
         if result is None:
             continue
         playback[result] += 1
-        attributes = next((span["attributes"] for span in _read_spans(row.spans_json)
-                           if isinstance(span, dict) and span.get("name") == "speech.complete"
-                           and isinstance(span.get("attributes"), dict)), {})
         started = attributes.get("playback_started")
         if isinstance(started, bool) and result != "cancelled":
             playback["classified"] += 1
             if not started and result == "failed":
                 playback["never_started"] += 1
-        if attributes.get("reason") in ("startup_timeout", "end_before_start", "speech_error"):
+        if attributes.get("reason") in RECOVERY_REASONS:
             playback[{"completed": "recovered", "failed": "recovery_failed", "cancelled": "recovery_cancelled"}[result]] += 1
     return {
+        "rounds": rounds.summary(),
         "stages": [{"operation": operation, "samples": len(values), **percentiles(values)}
                    for operation, values in stages.items()],
         "playback": playback,

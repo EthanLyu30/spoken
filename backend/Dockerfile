@@ -13,6 +13,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Application code (tests / .env / .venv are excluded via .dockerignore).
 COPY app ./app
+COPY alembic.ini ./
+COPY migrations ./migrations
 
 # Run as an unprivileged user. Pre-create /data (the docker-compose named-volume
 # mount point for SQLite) and own /app (default SQLite path) so a non-root
@@ -28,5 +30,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import os,sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/health').status==200 else 1)"
 
-# Bind $PORT when a host (Render / Railway / Fly…) injects one; default 8000 locally.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Single-container installs run a separate migration process first. Set
+# SPOKEN_MIGRATE_ON_START=0 when a release job already runs the migration CLI.
+CMD ["sh", "-ec", "if [ \"${SPOKEN_MIGRATE_ON_START:-1}\" = 1 ]; then python -m app.migrate upgrade; fi; exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

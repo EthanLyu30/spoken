@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   keepalive:
@@ -16,6 +20,16 @@ jobs:
         with:
           node-version: "20"
       - run: node --test ops/keepalive/check.test.mjs
+
+  release-tests:
+    name: Release sequencing and failure paths
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test ops/release/*.test.mjs
 
   backend:
     name: Backend (pytest)
@@ -57,7 +71,9 @@ jobs:
           tests/test_product_feedback.py tests/test_database_connections.py
           tests/test_words.py tests/test_scene_cues.py tests/test_word_retest.py
           tests/test_history_deletion.py tests/test_request_idempotency.py
-          tests/test_progress_read_budget.py
+          tests/test_progress_read_budget.py tests/test_migrations.py
+          tests/test_word_index.py tests/test_word_library.py tests/test_voice_rounds.py
+          tests/test_observability.py tests/test_admin_monitoring.py tests/test_telemetry_retention.py
 
   frontend:
     name: Frontend (lint + typecheck + build)
@@ -83,4 +99,66 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
       - name: Build
-        run: npm run build
+        run: npm run build -- --manifest
+      - name: Check first-load budget
+        run: npm run check:bundle
+
+  production:
+    needs: [keepalive, backend, frontend, release-tests]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.SPOKEN_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 35
+    concurrency:
+      group: spoken-production
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install release tools
+        run: |
+          python -m pip install -r backend/requirements.txt
+          npm install --global vercel@69.10.0
+      - name: Prepare checked frontend without publishing
+        env:
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_GIT_COMMIT_SHA: ${{ github.sha }}
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+        run: |
+          : "${VERCEL_ORG_ID:?}" "${VERCEL_PROJECT_ID:?}" "${VERCEL_TOKEN:?}"
+          vercel pull --yes --environment=production
+          vercel build --prod
+      - name: Install the database trust root for the migration client
+        env:
+          MIGRATION_CA_PEM: ${{ vars.MIGRATION_CA_PEM }}
+        run: |
+          if [ -n "$MIGRATION_CA_PEM" ]; then
+            mkdir -p "$HOME/.postgresql"
+            printf '%s\n' "$MIGRATION_CA_PEM" > "$HOME/.postgresql/root.crt"
+            openssl x509 -in "$HOME/.postgresql/root.crt" -noout -checkend 0
+          fi
+      - name: Migrate once, verify the exact Render backend, then publish Vercel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPOKEN_API_ORIGIN: ${{ vars.SPOKEN_API_ORIGIN }}
+          SPOKEN_SITE_ORIGIN: ${{ vars.SPOKEN_SITE_ORIGIN }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: node ops/release/gate.mjs

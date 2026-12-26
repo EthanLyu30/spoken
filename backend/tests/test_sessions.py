@@ -13,6 +13,7 @@ from app import db as database
 from app.api.chat import get_client
 from app.core.config import get_settings
 from app.main import app
+from app.migrate import upgrade
 from app.models.progress import LearningEvent
 from app.models.session import PracticeSession
 from app.schemas.feedback import Correction
@@ -421,7 +422,7 @@ def test_legacy_invalid_corrections_do_not_hide_the_session_or_valid_marks():
 
 
 @pytest.mark.skipif(database.engine.dialect.name != "postgresql", reason="requires PostgreSQL DDL locks")
-def test_postgres_migrates_legacy_sessions_from_concurrent_startups(monkeypatch):
+def test_postgres_migrates_legacy_sessions_from_concurrent_upgrades():
     test_engine = database.engine
     schema = f"session_migration_{uuid4().hex}"
     with test_engine.begin() as conn:
@@ -429,22 +430,23 @@ def test_postgres_migrates_legacy_sessions_from_concurrent_startups(monkeypatch)
     legacy = create_engine(test_engine.url, connect_args={"options": f"-c search_path={schema}"})
     try:
         with legacy.begin() as conn:
-            conn.exec_driver_sql("CREATE TABLE sessions (id INTEGER PRIMARY KEY, client_id VARCHAR(64), "
+            conn.exec_driver_sql("CREATE TABLE sessions (id SERIAL PRIMARY KEY, client_id VARCHAR(64), "
                                  "scenario_id VARCHAR(64), overall INTEGER, summary TEXT, tip TEXT, created_at TIMESTAMP)")
-            conn.exec_driver_sql("INSERT INTO sessions (id, client_id, scenario_id, overall, created_at) "
-                                 "VALUES (1, 'legacy-owner', 'custom', 82, CURRENT_TIMESTAMP)")
-        with monkeypatch.context() as migration:
-            migration.setattr(database, "engine", legacy)
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                migrations = [workers.submit(database._migrate_session_identity) for _ in range(2)]
-                for future in migrations:
-                    future.result(timeout=20)
+            conn.exec_driver_sql("INSERT INTO sessions (client_id, scenario_id, overall, created_at) "
+                                 "VALUES ('legacy-owner', 'custom', 82, CURRENT_TIMESTAMP)")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            migrations = [workers.submit(upgrade, legacy) for _ in range(2)]
+            for future in migrations:
+                future.result(timeout=20)
         with Session(legacy) as session:
             previous = session.get(PracticeSession, 1)
             assert previous.overall == 82 and previous.client_session_id is None
             assert previous.custom is None and previous.corrections == []
             previous.custom = {"title": "Museum tickets"}
+            added = PracticeSession(client_id="legacy-owner", scenario_id="cafe", overall=86)
+            session.add(added)
             session.commit()
+            assert added.id == 2
             assert session.get(PracticeSession, 1).custom == {"title": "Museum tickets"}
         assert any(index["name"] == "uq_sessions_owner_practice" and index["unique"]
                    for index in inspect(legacy).get_indexes("sessions", schema=schema))

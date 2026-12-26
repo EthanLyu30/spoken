@@ -1,3 +1,7 @@
+export const ms = (n: number | null | undefined) => n == null ? "—" : n >= 1000 ? `${(n / 1000).toFixed(2)} s` : `${Math.round(n)} ms`;
+export const number = (n: number | null) => n == null ? "—" : n.toLocaleString("zh-CN");
+export const date = (s: string) => new Date(s).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+
 /** Keep missing measurements distinct from zero and tiny positive charges. */
 export function referenceCost(min: number | null | undefined, max: number | null | undefined): string {
   if (min == null || max == null || !Number.isFinite(min) || !Number.isFinite(max)) return '—';

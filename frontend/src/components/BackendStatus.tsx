@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getHealth, withTimeout } from "../lib/api";
+import { onBackendResponse } from "../lib/httpClient";
 
 type State = "checking" | "waking" | "online" | "offline";
 
@@ -9,6 +10,7 @@ type State = "checking" | "waking" | "online" | "offline";
 // up after one slow request. The visible copy stays user-facing: no service
 // names, no infrastructure details.
 const PROBE_TIMEOUT_MS = 6_000;
+const INITIAL_GRACE_MS = 1_200;
 const RETRY_DELAY_MS = 2_500;
 const MAX_ATTEMPTS = 12; // ~12 × (≤6s + 2.5s) comfortably covers a cold start
 
@@ -34,7 +36,14 @@ export function BackendStatus() {
   useEffect(() => {
     setState("checking");
     const ctrl = new AbortController();
+    onBackendResponse(() => {
+      setState("online");
+      ctrl.abort();
+    }, ctrl.signal);
     (async () => {
+      // Home already requests a wallet and study plan. Probe only when those
+      // reads stall, fail, or come from cache. An explicit retry is immediate.
+      if (!attempt) await sleep(INITIAL_GRACE_MS, ctrl.signal);
       for (let i = 0; i < MAX_ATTEMPTS; i++) {
         if (ctrl.signal.aborted) return;
         try {

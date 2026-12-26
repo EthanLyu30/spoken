@@ -30,7 +30,17 @@ export interface AdminGuestRequests {
     by_kind: Record<"dialogue" | "asr" | "pronunciation" | "interview" | "feedback", number>;
   }[];
 }
+export interface VoiceRounds {
+  total: number; completed: number; recovered: number; failed: number;
+  cancelled: number; incomplete: number; failure_samples: number;
+  unlinked_samples: number; unlinked_failures: number; latest_failure_id: string | null;
+}
+export interface TelemetryWriter {
+  started_at: string; discarded_since_restart: number; queue_full_since_restart: number;
+  batches_since_restart: number; queue_wait_ms: Percentiles; batch_write_ms: Percentiles;
+}
 export interface AdminExperience {
+  rounds?: VoiceRounds;
   stages: (Percentiles & { operation: string; samples: number })[];
   playback: {
     completed: number; failed: number; cancelled: number; classified: number; never_started: number;
@@ -73,6 +83,7 @@ export interface AdminOverview {
   operations: string[]; facets?: { operations: string[]; models: string[]; releases: string[] };
   trend: { time: string; operation: string; count: number; p95: number | null }[];
   collection: { active: boolean; retention_days: number; max_records: number; source_budget?: number; at_capacity?: boolean; oldest_at: string | null; dropped_since_restart: number; write_errors_since_restart: number;
+    writer?: TelemetryWriter;
     sources?: Partial<Record<"server" | "browser", { source_budget: number; at_capacity: boolean; retained?: number; oldest_at?: string | null; test_budget?: number; test_retained?: number }>>;
     cleanup?: { active: boolean; interval_seconds: number; last_success_at: string | null; failures_since_restart: number } };
 }

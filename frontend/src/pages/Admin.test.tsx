@@ -209,6 +209,28 @@ it("loads accounts independently after an overview error and refreshes the activ
   expect(screen.getByText(/用户数据更新于/)).toBeVisible();
 });
 
+it("separates final voice outcomes, stage errors, and process-local retention", async () => {
+  const data = { ...overview, experience: { ...modelExperience(4, 120), rounds: {
+    total: 7, completed: 4, recovered: 2, failed: 1, cancelled: 1, incomplete: 1,
+    unlinked_samples: 3, unlinked_failures: 1, failure_samples: 8, latest_failure_id: trace.trace_id,
+  } }, collection: { ...overview.collection, writer: {
+    started_at: "2026-12-20T00:00:00Z", discarded_since_restart: 13, queue_full_since_restart: 2,
+    batches_since_restart: 130, queue_wait_ms: { p95: 12 }, batch_write_ms: { p95: 34 },
+  } } };
+  fetcher.mockImplementation(async (url: string) => Response.json(url.includes("/overview") ? data : trace));
+  show("overview");
+  const rounds = within(await screen.findByRole("region", { name: "语音轮次" }));
+  expect(rounds.getByText("最终失败").parentElement).toHaveTextContent("1");
+  expect(rounds.getByText("恢复成功").parentElement).toHaveTextContent("2");
+  expect(rounds.getByText(/8 条异常样本/)).toHaveTextContent(/3 条.*交互编号/);
+  const collection = within(screen.getByRole("region", {name:"采集性能"}));
+  expect(collection.getByText("未保留样本").parentElement).toHaveTextContent("13");
+  expect(collection.getByText("12 ms")).toBeVisible();
+  expect(collection.getByText("34 ms")).toBeVisible();
+  fireEvent.click(rounds.getByRole("button", { name: "查看最近失败" }));
+  expect(await screen.findByRole("complementary", { name: "调用详情" })).toBeVisible();
+});
+
 it("shows per-stage samples on the overview and opens playback diagnostics", async () => {
   fetcher.mockImplementation(async (url: string) => new Response(JSON.stringify(url.includes("/overview")
     ? { ...overview, experience: {

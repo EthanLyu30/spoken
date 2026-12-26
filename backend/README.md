@@ -25,11 +25,16 @@ copy .env.example .env            # Windows
 #   需要文字对话与评分时填入 DEEPSEEK_API_KEY
 #   需要语音识别与发音评测时填入 XF_*
 
-# 4) 启动服务
+# 4) 首次使用或拉取含迁移的更新后，先升级本地库
+python -m app.migrate upgrade
+
+# 5) 启动服务
 uvicorn app.main:app --reload
 ```
 
 服务默认监听 `http://127.0.0.1:8000`。
+
+迁移和服务读取同一个 `DATABASE_URL`，默认使用当前目录的 `spoken.db`。运行 `python -m app.migrate check` 可只读检查版本。启动时若版本不匹配，服务会退出并保留原库。首次升级已有数据库前请先备份并在副本演练，见[迁移与恢复](migrations/README.md)。
 
 ## 验证
 
@@ -41,7 +46,7 @@ uvicorn app.main:app --reload
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | `GET` | `/api/health` | 健康检查 |
-| `GET` | `/api/ready` | 就绪检查，验证数据库连通 |
+| `GET` | `/api/ready` | 验证数据库连通，响应头 `X-Spoken-Release` 标识运行中的版本 |
 | `GET` | `/api/scenarios` | 场景列表（后端为唯一数据源） |
 | `GET` | `/api/scenarios/{id}` | 单个场景详情（含开场白） |
 | `POST` | `/api/chat` | 一轮场景化角色扮演对话（DeepSeek 驱动） |
@@ -106,6 +111,7 @@ backend/
 │   ├── data/
 │   │   └── scenarios.py   # 场景定义（含角色设定，唯一数据源）
 │   ├── db.py              # SQLAlchemy 引擎 / 会话 / 依赖
+│   ├── migrate.py         # 迁移与版本检查命令
 │   ├── models/            # ORM 模型（Session / Turn / Score）
 │   ├── schemas/           # Pydantic 请求/响应模型
 │   └── services/
@@ -117,6 +123,7 @@ backend/
 │       ├── xf_asr.py      # 讯飞语音听写 (ASR)
 │       ├── xf_ise.py      # 讯飞语音评测 (ISE)
 │       └── pronunciation.py  # ISE 结果解析
+├── migrations/            # Alembic 迁移与恢复说明
 ├── tests/                 # pytest 用例
 ├── requirements.txt
 ├── requirements-dev.txt

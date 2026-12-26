@@ -3,12 +3,13 @@
 # Then set the secret env vars (sync:false) in the dashboard:
 #   DEEPSEEK_API_KEY, XF_APP_ID, XF_API_KEY, XF_API_SECRET,
 #   CORS_ORIGINS = your frontend origin (e.g. https://spoken.vercel.app)
-#   DATABASE_URL = a free Postgres URL (Neon/Supabase) so data persists across
-#                  restarts. Leave it unset to use ephemeral SQLite (resets on
-#                  redeploy). The container binds $PORT automatically.
+#   DATABASE_URL = the PostgreSQL database already upgraded by the release job.
+# See docs/RELEASE.md before connecting or manually syncing this Blueprint.
+# Local Docker Compose defaults to running the migration CLI before Uvicorn.
 services:
   - type: web
     name: spoken-backend-sg
+    autoDeployTrigger: "off"
     runtime: docker
     region: singapore
     dockerfilePath: ./backend/Dockerfile
@@ -16,6 +17,9 @@ services:
     plan: free
     healthCheckPath: /api/ready
     envVars:
+      # The production CI job upgrades this database before calling the hook.
+      - key: SPOKEN_MIGRATE_ON_START
+        value: "0"
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: DEEPSEEK_MODEL

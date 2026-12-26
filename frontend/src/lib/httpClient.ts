@@ -25,7 +25,14 @@ const metadata = new ReadResource();
 subscribeAuthGeneration(() => metadata.clear());
 subscribeProgress(() => metadata.clear());
 
-export async function readMetadata<T>(path: string, signal?: AbortSignal, force = false): Promise<T> {
+// Share the fact that a live request succeeded, never the response or identity.
+// Cached reads do not emit this signal.
+const responses = new EventTarget();
+export function onBackendResponse(listener: () => void, signal: AbortSignal) {
+  responses.addEventListener("online", listener, { once: true, signal });
+}
+
+export async function readMetadata<T>(path: string, signal?: AbortSignal, force = false, timeoutMs = DEFAULT_TIMEOUT): Promise<T> {
   const auth = getAuthGeneration();
   const device = getClientId();
   // getClientId may itself reconcile a changed guest identity.
@@ -35,7 +42,7 @@ export async function readMetadata<T>(path: string, signal?: AbortSignal, force 
   const valid = () => auth === getAuthGeneration() && progress === progressGeneration()
     && day === learningDay() && device === getClientId() && auth === getAuthGeneration();
   const key = JSON.stringify([auth, device, progress, day, BASE_URL, path]);
-  return metadata.read(key, sharedSignal => request<T>(path, { signal: sharedSignal }), valid, signal, force);
+  return metadata.read(key, sharedSignal => request<T>(path, { signal: sharedSignal }, timeoutMs), valid, signal, force);
 }
 
 /**
@@ -155,6 +162,7 @@ export async function request<T>(path: string, init?: RequestInit, timeoutMs = D
     }
     const data = await res.json() as T;
     checkGeneration();
+    if (route !== "/api/health" && !init?.signal?.aborted) responses.dispatchEvent(new Event("online"));
     if (updatesProgress) invalidateProgress();
     settlePending?.();
     return data;

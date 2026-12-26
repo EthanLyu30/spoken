@@ -71,10 +71,18 @@ export function saveConversationDraft(scope: ConversationScope, draft: Conversat
   return writeDraft(draftKey(scope.key, draft.practiceId), { ...draft, identity: scope.identity, writer: draftWriter });
 }
 
-// A saved receipt belongs to exactly one transcript. Never append new turns
-// to the old ID while auto-save is pending, even if the learner returns early.
+// A returning learner must see the last confirmed favorite before editing a
+// paused draft, or wait for a background submission to settle before retrying.
 const pending = new Map<string, Promise<void>>();
 export const pendingConversationSave = (practiceId: string) => pending.get(practiceId);
+
+export function trackConversationWrites(practiceId: string, writes: Promise<void>) {
+  const task = writes.finally(() => {
+    if (pending.get(practiceId) === task) pending.delete(practiceId);
+  });
+  pending.set(practiceId, task);
+  return task;
+}
 
 export function settleSubmittedDraft(scope: ConversationScope, practiceId: string) {
   const current = readConversationDraft(scope, practiceId);
@@ -93,11 +101,9 @@ export function trackConversationSave(
 ) {
   const { practiceId } = draft;
   saveConversationDraft(scope, { ...draft, submitted: "background" });
-  const task = request.then(() => {
+  return trackConversationWrites(practiceId, request.then(() => {
     if (generation === getAuthGeneration()) settleSubmittedDraft(scope, practiceId);
   }, error => {
     if (isDeletedPractice(error)) clearConversationDraft(scope, practiceId);
-  }).finally(() => pending.delete(practiceId));
-  pending.set(practiceId, task);
-  return task;
+  }));
 }

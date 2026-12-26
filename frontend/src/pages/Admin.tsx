@@ -6,7 +6,9 @@ import { EChart } from "../components/EChart";
 import { AdminUsers } from "../components/AdminUsers";
 import { AdminFeedbackInbox } from "../components/AdminFeedbackInbox";
 import { modelLabel, referenceCost } from '../lib/adminFormatting';
-import { AdminApiError, getAdminOverview, getAdminTrace, getAdminTraces, getDeployedBrowserRelease, type AdminAsrReplays, type AdminDelivery, type AdminExperience, type AdminFilters, type AdminOverview, type AdminSampleCoverage, type AdminTrace, type AdminTracePage, type AdminTraffic } from "../lib/adminApi";
+import { AdminApiError, getAdminOverview, getAdminTrace, getAdminTraces, getDeployedBrowserRelease, type AdminAsrReplays, type AdminDelivery, type AdminFilters, type AdminOverview, type AdminSampleCoverage, type AdminTrace, type AdminTracePage, type AdminTraffic } from "../lib/adminApi";
+import { CollectorSummary, ExperienceOverview, VoiceRoundSummary } from "../components/AdminExperience";
+import { ms, number, date } from "../lib/adminFormatting";
 import "../admin.css";
 
 const emptyTracePage: AdminTracePage = { items: [], total: 0 };
@@ -120,7 +122,6 @@ const names: Record<string, string> = {
   "speech.play_start": "音频播放 · play 至 playing",
   "voice.first_audio": "整轮语音 · 说话结束至播放开始回调", "voice.complete": "整轮语音 · 完成（含播放）",
 };
-const ms = (n: number | null | undefined) => n == null ? "—" : n >= 1000 ? `${(n / 1000).toFixed(2)} s` : `${Math.round(n)} ms`;
 function formatReplayDelay(delay: number | null) {
   if (delay == null || !Number.isFinite(delay) || delay < 0) return "未采集";
   if (delay < 60_000) return ms(delay);
@@ -132,8 +133,6 @@ function formatReplayDelay(delay: number | null) {
   ];
   return parts.filter(([value]) => value > 0).map(([value, unit]) => `${value} ${unit}`).join(" ");
 }
-const number = (n: number | null) => n == null ? "—" : n.toLocaleString("zh-CN");
-const date = (s: string) => new Date(s).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const forbidden = (err: unknown) => err instanceof AdminApiError && (err.status === 401 || err.status === 403);
 
 function TestRunFilter({ value, onApply }: { value: string; onApply: (value: string) => void }) {
@@ -551,8 +550,10 @@ export default function Admin() {
       </section>}
       {filters.source === "browser" && data.asr_replays && <AsrReplaySummary summary={data.asr_replays}
         onlyReplays={filters.delivery === "replay"} />}
+      {!diagnostics && data.experience?.rounds && <VoiceRoundSummary rounds={data.experience.rounds} inspect={inspect} />}
       {!diagnostics && data.experience && <ExperienceOverview experience={data.experience}
         onPlaybackDetails={openPlaybackDiagnostics} />}
+      {!diagnostics && data.collection.writer && <CollectorSummary writer={data.collection.writer} />}
       {!viewingFeedbackPool && <section className={`admin-panels${filters.source === "browser" ? " admin-panels-single" : ""}`}>
         <article className="admin-panel admin-trend"><div className="admin-panel-heading"><h2>耗时趋势</h2><span>每小时 P95 · 按业务分别统计</span></div>
           {data.trend.length ? (
@@ -626,13 +627,6 @@ export default function Admin() {
   </main>;
 }
 
-const stageNames: Record<string, string> = {
-  "model.first_text": "模型请求至首段文本",
-  "chat.first_text": "浏览器请求至首段文本",
-  "chat.complete": "浏览器请求至全文返回",
-  "speech.request_to_audio": "提交至播放开始回调",
-};
-
 function SampleRange({ coverage, listOnly }: { coverage: AdminSampleCoverage; listOnly: boolean }) {
   const { oldest_at, newest_at } = coverage;
   return <p className="admin-scope-caption"><span>
@@ -668,35 +662,6 @@ function AsrReplaySummary({ summary, onlyReplays }: { summary: AdminAsrReplays; 
       </dd></div>
     </dl>
   </section>;
-}
-
-function ExperienceOverview({ experience, onPlaybackDetails }: { experience: AdminExperience; onPlaybackDetails: () => void }) {
-  const { stages, playback } = experience;
-  const samples = playback.completed + playback.failed + playback.cancelled;
-  const recoveryResults = playback.recovered + playback.recovery_failed + playback.recovery_cancelled;
-  return <div className="admin-experience-grid">
-    <section className="admin-panel" aria-label="新对话等待">
-      <div className="admin-panel-heading"><h2><Clock3 size={16} />新对话等待</h2><span>流式场景对话</span></div>
-      <div className="admin-table-wrap"><table><thead><tr><th scope="col">计时区间</th><th scope="col">P50</th><th scope="col">P95</th><th scope="col">样本</th></tr></thead>
-        <tbody>{stages.map(stage => <tr key={stage.operation}>
-          <td>{stageNames[stage.operation] ?? stage.operation}</td><td>{ms(stage.p50)}</td><td>{ms(stage.p95)}</td><td>{number(stage.samples)}</td>
-        </tr>)}</tbody>
-      </table></div>
-      <p className="admin-panel-caption">各行按成功采集的样本分别计算，起点和覆盖范围不同。播放开始取浏览器回调，各段分位数不累加。</p>
-    </section>
-    <section className="admin-panel" aria-label="语音播放结果">
-      <div className="admin-panel-heading"><h2>语音播放结果</h2><button className="admin-inline-link" onClick={onPlaybackDetails}>查看记录 <ArrowRight size={14} /></button></div>
-      <dl className="admin-voice-summary">
-        <div><dt>播放完成</dt><dd>{samples ? number(playback.completed) : "—"}</dd></div>
-        <div><dt>播放失败</dt><dd>{samples ? number(playback.failed) : "—"}</dd></div>
-        <div><dt>回退后完成</dt><dd>{recoveryResults ? number(playback.recovered) : "—"}</dd></div>
-        <div><dt>回退后失败</dt><dd>{recoveryResults ? number(playback.recovery_failed) : "—"}</dd></div>
-      </dl>
-      <p className="admin-panel-caption">{samples
-        ? `${number(samples)} 条播放结果，取消 ${number(playback.cancelled)} 条。${playback.classified ? `有启动状态的 ${number(playback.classified)} 条中，${number(playback.never_started)} 条失败且未启动。` : "尚无新版启动状态样本。"}`
-        : "暂无播放结果样本。"}{recoveryResults > 0 && `回退后取消 ${number(playback.recovery_cancelled)} 条。`} 回退属于播放结果的子集。</p>
-    </section>
-  </div>;
 }
 
 function TraceDetail({ detail, onInspect, onClose }: { detail: AdminTrace; onInspect: (id: string) => void; onClose: () => void }) {

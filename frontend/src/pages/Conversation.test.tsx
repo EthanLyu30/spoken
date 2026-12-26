@@ -296,6 +296,25 @@ it("offers only complete turns after pausing during an interrupted reply", async
   expect(mocks.streamChat).toHaveBeenCalledOnce();
 });
 
+it("keeps a resumed conversation editable through Strict Mode's effect replay until an actual exit", async () => {
+  const scope = conversationScope("cafe", null);
+  saveConversationDraft(scope, {
+    practiceId: "strict-resume", input: "", inputMode: "text", marked: [],
+    messages: [{ role: "user", content: "One espresso." }, { role: "assistant", content: "For here?" }],
+  });
+  const view = render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }} initialEntries={["/practice/cafe"]}>
+    <Routes><Route path="/practice/:scenarioId" element={<Conversation />} /></Routes>
+  </MemoryRouter>, { reactStrictMode: true });
+  fireEvent.click(button("继续练习"));
+  expect(await screen.findByText("For here?")).toBeVisible();
+  expect(mocks.postFeedback).not.toHaveBeenCalled();
+  expect(mocks.postSession).not.toHaveBeenCalled();
+  expect(readConversationDraft(scope, "strict-resume")?.submitted).toBeUndefined();
+  view.unmount();
+  expect(mocks.postFeedback).toHaveBeenCalledOnce();
+  expect(mocks.postSession).toHaveBeenCalledWith(expect.objectContaining({ client_session_id: "strict-resume" }));
+});
+
 it("isolates unsent drafts by account version and full custom scene, and forgets discarded text", async () => {
   const scene = { title: "Cafe", title_zh: "咖啡馆", partner_role: "Barista", opening_line: "Hello", goal: "Coffee", persona: "Barista" };
   const token = (ver: string) => "header." + btoa(JSON.stringify({ sub: "123", ver })) + ".signature";
@@ -712,6 +731,48 @@ it("saves both learner turns when the first spoken reply breaks and the next rep
   await expect(pending).resolves.toBe("cancelled");
 });
 
+it.each(["interrupt", "abort"])("ignores late voice deltas and completion when %s arrives first", async first => {
+  const queue = { started: new Promise<void>(() => {}), feed: vi.fn(), end: vi.fn(), stop: vi.fn() };
+  mocks.createSpeechQueue.mockReturnValueOnce(queue);
+  let delta!: (text: string) => void;
+  let complete!: (text: string) => void;
+  mocks.streamChat.mockImplementationOnce((_id, _history, onText) => {
+    delta = onText;
+    return new Promise<string>(resolve => { complete = resolve; });
+  });
+  const view = await openCafe();
+  await act(async () => { fireEvent.click(button("开始语音对话")); });
+  const call = mocks.startVoiceCall.mock.calls[0][0] as CallCallbacks;
+  const controller = new AbortController();
+  let pending!: ReturnType<CallCallbacks["reply"]>;
+  act(() => {
+    pending = call.reply("One tea.", new ArrayBuffer(2), vi.fn(), controller.signal);
+    delta("Partial");
+  });
+  expect(screen.getByText("Partial")).toBeVisible();
+  act(() => {
+    if (first === "abort") controller.abort();
+    else call.interrupt?.();
+    call.onPhase("reconnecting");
+    delta("Stale partial");
+  });
+  expect(screen.getByRole("main")).not.toHaveTextContent(/partial/i);
+  await act(async () => {
+    complete("Stale final.");
+    await expect(pending).resolves.toBe("cancelled");
+  });
+  act(() => {
+    if (first === "abort") call.interrupt?.();
+    else controller.abort();
+  });
+  expect(queue.end).not.toHaveBeenCalled();
+  expect(queue.stop).toHaveBeenCalledOnce();
+  view.unmount();
+  expect(mocks.postFeedback.mock.calls[0][1]).toEqual([
+    { role: "assistant", content: "Hello" }, { role: "user", content: "One tea." },
+  ]);
+});
+
 it("recovers an interrupted stream through the plain endpoint and speaks only the completed reply", async () => {
   const user = userEvent.setup();
   mocks.streamChat.mockImplementationOnce(async (_id, _history, onText) => {
@@ -782,7 +843,7 @@ it("saves a recommended sentence to the word bag and only marks the chosen artic
   }]);
 });
 
-it.each(["summary", "leaving", "changing owner", "retrying a failed background save", "discarding in another tab"] as const)(
+it.each(["summary", "pausing then leaving", "leaving", "changing owner", "retrying a failed background save", "discarding in another tab"] as const)(
   "only keeps a confirmed natural-sentence favorite when %s", async (exit) => {
   const sentence = "I really liked the talk on sales theory in the media.";
   useSession.getState().clear();
@@ -814,6 +875,26 @@ it.each(["summary", "leaving", "changing owner", "retrying a failed background s
   await user.click(screen.getByRole("button", { name: "收藏推荐表达" }));
   const favorite = { turn_index: 1, marked: true, self_marked: true, original: sentence, suggestion: sentence, note: "" };
   const collect = () => confirm({ id: 14, text: sentence, kind: "sentence", scenario_id: "cafe" });
+  if (exit === "pausing then leaving") {
+    const scope = conversationScope("cafe", null);
+    const practiceId = readConversationDraft(scope)!.practiceId;
+    await user.click(button("暂停练习"));
+    view.unmount();
+    practicePage();
+    expect(screen.queryByRole("button", { name: "继续练习" })).not.toBeInTheDocument();
+    await act(async () => collect());
+    await user.click(await screen.findByRole("button", { name: "继续练习" }));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "My next line." } });
+    await user.click(button("暂停练习"));
+    await screen.findByText("Scenes");
+    expect(mocks.postFeedback).not.toHaveBeenCalled();
+    expect(mocks.postSession).not.toHaveBeenCalled();
+    const draft = readConversationDraft(scope, practiceId);
+    expect(draft?.submitted).toBeUndefined();
+    expect(draft?.input).toBe("My next line.");
+    expect(draft?.marked).toEqual([favorite]);
+    return;
+  }
   if (exit !== "summary") {
     mocks.postFeedback.mockRejectedValueOnce(new Error("unable to grade now"));
     view.unmount();
@@ -859,6 +940,44 @@ it.each(["summary", "leaving", "changing owner", "retrying a failed background s
   await act(async () => collect());
   expect(await screen.findByRole("heading", { name: "练习小结" })).toBeVisible();
   expect(useSession.getState().markedCorrections).toEqual([favorite]);
+});
+
+it("retains both favorites when leaving a paused draft between confirmations without grading it", async () => {
+  const scope = conversationScope("cafe", null);
+  saveConversationDraft(scope, {
+    practiceId: "pause-two", input: "", inputMode: "text", marked: [],
+    messages: [
+      { role: "assistant", content: "Hi!" }, { role: "user", content: "One coffee." },
+      { role: "assistant", content: "Anything else?" }, { role: "user", content: "A cookie, please." },
+      { role: "assistant", content: "Sure." },
+    ],
+  });
+  mocks.showCorrectionCards = true;
+  const view = practicePage();
+  fireEvent.click(button("继续练习"));
+  const confirm: (() => void)[] = [];
+  for (const text of ["One coffee.", "A cookie, please."]) {
+    mocks.postTurnCorrection.mockResolvedValueOnce({ original: text, suggestion: text, natural: true, issues: [] });
+    mocks.postWord.mockReturnValueOnce(new Promise(resolve => {
+      const id = 20 + confirm.length;
+      confirm.push(() => resolve({ id, text, example: text, meaning: "", kind: "sentence", scenario_id: "cafe",
+        mastered: false, created_at: "2026-11-25T08:00:00" }));
+    }));
+    fireEvent.click(screen.getAllByRole("button", { name: "即时纠错" })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "收藏推荐表达" }));
+  }
+  fireEvent.click(button("暂停练习"));
+  await act(async () => confirm[0]());
+  view.unmount();
+  await act(async () => confirm[1]());
+  const draft = readConversationDraft(scope, "pause-two");
+  expect(draft?.marked).toMatchObject([
+    { turn_index: 1, suggestion: "One coffee.", self_marked: true },
+    { turn_index: 3, suggestion: "A cookie, please.", self_marked: true },
+  ]);
+  expect(draft?.submitted).toBeUndefined();
+  expect(mocks.postFeedback).not.toHaveBeenCalled();
+  expect(mocks.postSession).not.toHaveBeenCalled();
 });
 
 it("saves the transcript and manually marked fix when scoring times out after leaving", async () => {
@@ -1112,6 +1231,15 @@ it("keeps manual replay independent while a fresh reply is generating", async ()
   complete("Fresh."); await screen.findByText("Fresh.");
   expect(stop).toHaveBeenCalledOnce();
   expect(mocks.speakText).toHaveBeenLastCalledWith("Fresh.", "cafe", expect.objectContaining({preparation:mocks.prepareSpeech.mock.results[0].value}));
+});
+it("respects an unmute before the pending reply completes", async () => {
+  const { user, complete } = await pendingTypedReply();
+  await user.click(button("关闭朗读"));
+  await user.click(button("开启朗读"));
+  expect(mocks.speakText).not.toHaveBeenCalled();
+  complete("Now audible.");
+  await screen.findByText("Now audible.");
+  expect(mocks.speakText.mock.calls.map(([text]) => text)).toEqual(["Now audible."]);
 });
 it.each(["mute", "identity", "unmount"])("disposes pending discovery on %s and suppresses stale autoplay", async reason => {
   const {user, view, complete} = await pendingTypedReply();

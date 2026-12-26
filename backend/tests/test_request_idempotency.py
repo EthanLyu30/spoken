@@ -249,9 +249,9 @@ def test_receipts_roll_back_with_failed_awards_and_allow_retry(client, monkeypat
         json={"remembered": True, "client_request_id": "review"}).json()["box"] == 1
 
 
-def test_additive_receipt_table_install_keeps_legacy_records(tmp_path, monkeypatch):
+def test_additive_receipt_table_install_keeps_legacy_records(tmp_path):
     from sqlalchemy import create_engine, inspect
-    from app import db as database
+    from app.migrate import upgrade
     from app.models.practice import PracticeRecord
 
     engine = create_engine("sqlite:///" + str(tmp_path / "upgrade.db"))
@@ -259,10 +259,8 @@ def test_additive_receipt_table_install_keeps_legacy_records(tmp_path, monkeypat
     with engine.begin() as conn:
         conn.execute(PracticeRecord.__table__.insert().values(client_id="legacy", kind="interview",
             score=5, title="Keep", detail="private original"))
-    monkeypatch.setattr(database, "engine", engine)
-    monkeypatch.setattr(database, "_url", str(engine.url))
-    database.init_db()
-    database.init_db()
+    upgrade(engine)
+    upgrade(engine)
     assert "request_receipts" in inspect(engine).get_table_names()
     with engine.connect() as conn:
         assert conn.scalar(select(PracticeRecord.detail)) == "private original"

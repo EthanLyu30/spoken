@@ -769,6 +769,16 @@ def test_overview_counts_playback_once_and_keeps_recovery_diagnostics(client):
     assert stages["chat.first_text"]["samples"] == old_stages["chat.first_text"]["samples"] + 1
 
 
+def test_collection_performance_is_process_scoped_and_separate_from_voice_results(client):
+    headers = account(client, admin=True)
+    snapshot = client.get("/api/admin/overview?traffic=unmarked", headers=headers).json()
+    collector = snapshot["collection"]["writer"]
+    assert collector["started_at"].endswith("Z")
+    assert collector["discarded_since_restart"] >= 0 and collector["queue_full_since_restart"] >= 0
+    assert set(collector["queue_wait_ms"]) == set(collector["batch_write_ms"]) == {"p50", "p95", "p99"}
+    assert "experience" not in snapshot
+
+
 def test_experience_uses_server_and_browser_releases_independently(client):
     from app.db import SessionLocal
     from app.models.telemetry import TelemetryRecord

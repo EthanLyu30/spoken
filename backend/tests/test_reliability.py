@@ -76,18 +76,16 @@ def test_long_practice_saves_the_full_transcript():
     assert len(response.json()["messages"]) == 100
 
 
-def test_existing_sqlite_history_survives_the_session_identity_migration(monkeypatch):
+def test_existing_sqlite_history_survives_the_session_identity_migration():
     from sqlalchemy import create_engine
-    from app import db
+    from app.migrate import upgrade
     legacy = create_engine("sqlite:///:memory:")
     try:
         with legacy.begin() as conn:
             conn.exec_driver_sql("CREATE TABLE sessions (id INTEGER PRIMARY KEY, client_id VARCHAR(64), scenario_id VARCHAR(64), overall INTEGER, summary TEXT, tip TEXT, created_at DATETIME)")
             conn.exec_driver_sql("INSERT INTO sessions (id, client_id, scenario_id, overall) VALUES (1, 'old-device', 'cafe', 82)")
-        monkeypatch.setattr(db, "engine", legacy)
-        monkeypatch.setattr(db, "_url", "sqlite:///:memory:")
-        db.init_db()
-        db.init_db()  # upgrades are idempotent
+        upgrade(legacy)
+        upgrade(legacy)
         with legacy.connect() as conn:
             row = conn.exec_driver_sql("SELECT client_id, overall, client_session_id, corrections, custom FROM sessions WHERE id = 1").one()
             assert tuple(row) == ("old-device", 82, None, "[]", None)

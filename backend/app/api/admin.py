@@ -76,6 +76,11 @@ def _overview(request, options, db, include_experience=False,
         "dropped_since_restart": sink.dropped if sink else 0,
         "write_errors_since_restart": sink.write_errors if sink else 0,
         "active": sink is not None and get_settings().telemetry_enabled}
+    # The writer belongs to this process, not to the selected release, source
+    # or date range. Old snapshots without a writer must stay distinguishable.
+    metrics = getattr(sink, "metrics", None)
+    if callable(metrics):
+        data["collection"]["writer"] = metrics()
     retention = getattr(request.app.state, 'telemetry_retention', None)
     data['collection']['cleanup'] = {'active': retention is not None,
         'interval_seconds': retention.interval_seconds if retention else 3600,
@@ -126,6 +131,9 @@ def _detail(trace_id, db):
         raise HTTPException(status_code=404, detail="调用记录不存在或已超过保留期")
     data = serialize(row, detail=True)
     data["related"] = [serialize(r) for r in db.scalars(select(TelemetryRecord).where(
-        TelemetryRecord.interaction_id == row.interaction_id, TelemetryRecord.trace_id != row.trace_id
+        TelemetryRecord.interaction_id == row.interaction_id, TelemetryRecord.trace_id != row.trace_id,
+        TelemetryRecord.test_run_id == row.test_run_id,
+        # Server and browser versions can differ during a rolling release.
+        (TelemetryRecord.source != row.source) | (TelemetryRecord.release == row.release),
     ).order_by(TelemetryRecord.id).limit(30)).all()] if row.interaction_id else []
     return data

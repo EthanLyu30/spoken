@@ -15,6 +15,7 @@ from sqlalchemy.pool import QueuePool
 
 import app.db as database
 from app.main import app
+from app.migrate import upgrade
 
 
 def test_ready_probe_round_trips_to_the_database():
@@ -202,16 +203,18 @@ def test_exhausted_pool_records_a_connection_acquisition_timeout(operation):
         engine.dispose()
 
 
-def test_legacy_telemetry_migration_preserves_rows_and_is_repeatable(tmp_path, monkeypatch):
+def test_legacy_telemetry_migration_preserves_rows_and_is_repeatable(tmp_path):
     legacy = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
     try:
         with legacy.begin() as connection:
-            connection.exec_driver_sql("CREATE TABLE telemetry_records (id INTEGER PRIMARY KEY, trace_id TEXT)")
-            connection.exec_driver_sql("INSERT INTO telemetry_records VALUES (1, 'legacy-trace')")
-        monkeypatch.setattr(database, "engine", legacy)
-        monkeypatch.setattr(database, "_url", str(legacy.url))
-        database._migrate_telemetry_errors()
-        database._migrate_telemetry_errors()
+            connection.exec_driver_sql("""CREATE TABLE telemetry_records (
+                id INTEGER PRIMARY KEY, trace_id TEXT, interaction_id TEXT, started_at TIMESTAMP,
+                operation TEXT, source TEXT, outcome TEXT, duration_ms FLOAT, http_status INTEGER,
+                ttft_ms FLOAT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                release TEXT, spans_json TEXT)""")
+            connection.exec_driver_sql("INSERT INTO telemetry_records (id, trace_id) VALUES (1, 'legacy-trace')")
+        upgrade(legacy)
+        upgrade(legacy)
         columns = {column['name'] for column in inspect(legacy).get_columns('telemetry_records')}
         assert {'error_type', 'error_cause_type', 'received_at', 'is_replay'} <= columns
         with legacy.connect() as connection:
@@ -222,20 +225,20 @@ def test_legacy_telemetry_migration_preserves_rows_and_is_repeatable(tmp_path, m
         legacy.dispose()
 
 
-def test_legacy_word_bag_migration_preserves_scheduling_and_scenario(monkeypatch):
+def test_legacy_word_bag_migration_preserves_scheduling_and_scenario():
     legacy = create_engine("sqlite://")
     try:
         with legacy.begin() as connection:
             connection.exec_driver_sql("""CREATE TABLE words (
                 id INTEGER PRIMARY KEY, text TEXT, scenario_id TEXT, created_at DATETIME,
-                due_at DATETIME, box INTEGER, topic VARCHAR(48), familiarity VARCHAR(16)
+                due_at DATETIME, box INTEGER, topic VARCHAR(48), familiarity VARCHAR(16),
+                meaning TEXT, example TEXT, kind TEXT, mastered BOOLEAN
             )""")
             connection.exec_driver_sql("""INSERT INTO words VALUES
-                (1, 'sign the contract', 'negotiation', '2026-11-20', '2026-11-28', 3, '签约', 'familiar')""")
-        monkeypatch.setattr(database, "engine", legacy)
-        monkeypatch.setattr(database, "_url", str(legacy.url))
-        database._migrate_sqlite()
-        database._migrate_sqlite()
+                (1, 'sign the contract', 'negotiation', '2026-11-20', '2026-11-28', 3, '签约', 'familiar',
+                 '', '', 'phrase', FALSE)""")
+        upgrade(legacy)
+        upgrade(legacy)
         with legacy.connect() as connection:
             assert connection.exec_driver_sql(
                 "SELECT scenario_id, due_at, box, topic, familiarity, source, review_translation, learning_pending FROM words"
@@ -245,7 +248,9 @@ def test_legacy_word_bag_migration_preserves_scheduling_and_scenario(monkeypatch
 
 
 @pytest.mark.skipif(database.engine.dialect.name != "postgresql", reason="requires PostgreSQL word-bag DDL")
-def test_postgres_word_source_migration_preserves_legacy_rows_on_concurrent_startup(monkeypatch):
+def test_postgres_word_source_migration_preserves_legacy_rows_on_concurrent_upgrade():
+    from app.models.word import WordEntry
+
     test_engine = database.engine
     schema = f"word_source_migration_{uuid4().hex}"
     with test_engine.begin() as connection:
@@ -254,18 +259,21 @@ def test_postgres_word_source_migration_preserves_legacy_rows_on_concurrent_star
     try:
         with legacy.begin() as connection:
             connection.exec_driver_sql("""CREATE TABLE words (
-                id INTEGER PRIMARY KEY, text VARCHAR(128), scenario_id VARCHAR(64),
-                due_at TIMESTAMP, box INTEGER, topic VARCHAR(48), familiarity VARCHAR(16)
+                id SERIAL PRIMARY KEY, text VARCHAR(128), scenario_id VARCHAR(64),
+                due_at TIMESTAMP, box INTEGER, topic VARCHAR(48), familiarity VARCHAR(16),
+                created_at TIMESTAMP, meaning TEXT, example TEXT, kind TEXT, mastered BOOLEAN
             )""")
-            connection.exec_driver_sql("CREATE TABLE learning_events (word_text VARCHAR(128))")
-            connection.exec_driver_sql("""INSERT INTO words VALUES (1, 'sign the contract',
-                'negotiation', '2026-11-28 09:00:00', 3, '签约', 'familiar')""")
-        with monkeypatch.context() as migration:
-            migration.setattr(database, "engine", legacy)
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                runs = [workers.submit(database._migrate_word_topics) for _ in range(2)]
-                for run in runs:
-                    run.result(timeout=20)
+            connection.exec_driver_sql("""CREATE TABLE learning_events (
+                event_key VARCHAR(80) PRIMARY KEY, client_id VARCHAR(64), event_type VARCHAR(24),
+                source_id INTEGER, client_session_id VARCHAR(64), occurred_at TIMESTAMP,
+                scenario_id VARCHAR(64), kind VARCHAR(24), score FLOAT, word_text VARCHAR(128))""")
+            connection.exec_driver_sql("""INSERT INTO words VALUES (DEFAULT, 'sign the contract',
+                'negotiation', '2026-11-28 09:00:00', 3, '签约', 'familiar',
+                '2026-11-20', '', '', 'phrase', FALSE)""")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            runs = [workers.submit(upgrade, legacy) for _ in range(2)]
+            for run in runs:
+                run.result(timeout=20)
         inspector = inspect(legacy)
         words = {column["name"]: column["type"] for column in inspector.get_columns("words")}
         events = {column["name"]: column["type"] for column in inspector.get_columns("learning_events")}
@@ -277,6 +285,11 @@ def test_postgres_word_source_migration_preserves_legacy_rows_on_concurrent_star
                 )
             connection.exec_driver_sql("""UPDATE words SET source = '{"key":"negotiation"}' WHERE id = 1""")
             assert connection.exec_driver_sql("SELECT source FROM words WHERE id = 1").scalar_one() == {"key": "negotiation"}
+        with Session(legacy) as session:
+            added = WordEntry(text="review", client_id="legacy-owner")
+            session.add(added)
+            session.commit()
+            assert added.id == 2
     finally:
         legacy.dispose()
         with test_engine.begin() as connection:

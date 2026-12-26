@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, Clock, MessagesSquare } from "lucide-react";
 import { Link } from "react-router-dom";
-import { request } from "../lib/api";
+import { getDailyPlan, getStudyResults } from "../lib/api";
 import { getAuthGeneration, subscribeAuthGeneration } from "../lib/authToken";
 import { progressGeneration, subscribeProgress } from "../lib/progressCache";
 import { correctionDrills, isCorrectionCategory } from "../lib/practiceCorrections";
@@ -9,14 +9,7 @@ import { getScenario } from "../data/scenarios";
 import { useLearningDay } from "../hooks/useLearningDay";
 import "./StudyInsights.css";
 
-type Plan = { learn: number; due: number; scene: string | null; focus: string | null };
-type Recall = { first: number; attempts: number };
-type Outcomes = Recall & {
-  second: number; guided: number; retention_7: Recall; retention_30: Recall;
-  sessions: number; categories: number; recurring: number; used: number; expressions: number;
-};
-
-function useStudyRead<T>(path: string, active: boolean, refresh = 0) {
+function useStudyRead<T>(load: (signal: AbortSignal, force: boolean) => Promise<T>, active: boolean, refresh = 0) {
   const generation = useSyncExternalStore(subscribeAuthGeneration, getAuthGeneration, getAuthGeneration);
   const revision = useSyncExternalStore(subscribeProgress, progressGeneration, progressGeneration);
   const day = useLearningDay();
@@ -29,7 +22,7 @@ function useStudyRead<T>(path: string, active: boolean, refresh = 0) {
     const current = () => !controller.signal.aborted && generation === getAuthGeneration() && revision === progressGeneration();
     async function read() {
       try {
-        const data = await request<T>(path, { signal: controller.signal, cache: "no-store" }, 8000);
+        const data = await load(controller.signal, refresh > 0 || retry > 0);
         if (current()) setResult({ key, data });
       } catch {
         if (current()) setResult({ key, error: true });
@@ -37,12 +30,12 @@ function useStudyRead<T>(path: string, active: boolean, refresh = 0) {
     }
     void read();
     return () => controller.abort();
-  }, [active, path, generation, revision, key]);
+  }, [active, load, generation, revision, key, refresh, retry]);
   return { ...(result?.key === key ? result : undefined), retry: () => setRetry(value => value + 1) };
 }
 
 export function DailyStudy() {
-  const { data } = useStudyRead<Plan>("/api/progress/study", true);
+  const { data } = useStudyRead(getDailyPlan, true);
   const scene = data?.scene && getScenario(data.scene);
   if (!data || (!data.learn && !data.due && !scene)) return null;
   const focus = isCorrectionCategory(data.focus) ? data.focus : null;
@@ -69,7 +62,7 @@ function Rate({ name, count, total }: { name: string; count: number; total: numb
 
 export function StudyOutcomes({ refresh = 0 }: { refresh?: number }) {
   const [open, setOpen] = useState(false);
-  const { data, error, retry } = useStudyRead<Outcomes>("/api/progress/outcomes", open, refresh);
+  const { data, error, retry } = useStudyRead(getStudyResults, open, refresh);
   return <details className="study-outcomes" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><ChartNoAxesColumnIncreasing aria-hidden="true" /><span>学习效果</span><small>近 30 天</small></summary>
     {error ? <p role="alert">暂时无法读取学习效果。 <button className="ui-link" onClick={retry}>重试</button></p>

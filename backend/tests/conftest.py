@@ -35,6 +35,15 @@ def _cleanup_test_db() -> None:
         pass
 
 
+@pytest.fixture(scope="session", autouse=True)
+def migrate_test_database():
+    """Install the release schema once, including on disposable PostgreSQL."""
+    from app.db import engine
+    from app.migrate import upgrade
+
+    upgrade(engine)
+
+
 @pytest.fixture(autouse=True)
 def independent_request_quota(monkeypatch):
     # TestClient uses the same IP in every case. Keep the middleware's real

@@ -5,8 +5,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, insert, select, update
 
-from app import db as database
 from app.db import SessionLocal
+from app.migrate import upgrade
 from app.models.word import WordEntry
 from app.services.word_index import backfill_review_masks, effective_topic, review_mask, search_match
 
@@ -144,26 +144,23 @@ def test_review_mask_only_refreshes_when_prompt_content_changes():
             assert db.scalar(select(WordEntry.review_mask).where(WordEntry.id == entry.id)) == expected
 
 
-def test_legacy_masks_backfill_in_batches_without_rewriting_existing_rows(monkeypatch):
+def test_legacy_masks_backfill_in_batches_without_rewriting_existing_rows():
     legacy = create_engine("sqlite://")
-    monkeypatch.setattr(database, "engine", legacy)
-    monkeypatch.setattr(database, "_url", str(legacy.url))
     try:
         with legacy.begin() as conn:
             conn.exec_driver_sql("""CREATE TABLE words (
                 id INTEGER PRIMARY KEY, text TEXT, meaning TEXT, example TEXT, kind TEXT,
-                created_at TEXT, box INTEGER, due_at TEXT)""")
+                created_at TEXT, box INTEGER, due_at TEXT, scenario_id TEXT, mastered BOOLEAN)""")
             conn.exec_driver_sql(
-                "INSERT INTO words VALUES (?, 'check in', '', '', 'phrase', 'old', 3, 'later')",
+                "INSERT INTO words VALUES (?, 'check in', '', '', 'phrase', '2026-11-20', 3, 'later', '', FALSE)",
                 [(i,) for i in range(257)],
             )
-        database._migrate_sqlite()
-        backfill_review_masks(legacy)
+        upgrade(legacy)
         with legacy.begin() as conn:
             assert conn.exec_driver_sql("SELECT count(*) FROM words WHERE review_mask = 2").scalar_one() == 257
             conn.exec_driver_sql("UPDATE words SET review_mask = 1 WHERE id = 0")
             conn.exec_driver_sql("UPDATE words SET review_mask = NULL, meaning = '登记' WHERE id = 2")
-        database._migrate_sqlite()
+        upgrade(legacy)
         backfill_review_masks(legacy)
         with legacy.connect() as conn:
             assert conn.exec_driver_sql(

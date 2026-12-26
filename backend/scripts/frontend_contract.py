@@ -1,7 +1,6 @@
 """Refresh shared learning types with python -m scripts.frontend_contract."""
 from pathlib import Path
 import json
-import os
 
 
 def render_contract(spec: dict) -> str:
@@ -33,8 +32,6 @@ def render_contract(spec: dict) -> str:
 
 
 if __name__ == "__main__":
-    # Importing the ASGI app also initializes its database.
-    os.environ["DATABASE_URL"] = "sqlite:///:memory:"
     from app.main import app
 
     target = Path(__file__).resolve().parents[2] / "frontend/src/lib/apiContract.ts"

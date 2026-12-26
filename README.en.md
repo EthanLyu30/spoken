@@ -46,6 +46,7 @@ cd backend
 python -m venv .venv
 cp .env.example .env
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m app.migrate upgrade
 .venv/bin/python -m uvicorn app.main:app --reload
 ```
 

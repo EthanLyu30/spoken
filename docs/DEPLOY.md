@@ -24,7 +24,11 @@ docker compose up -d --build
 
 ## 方式 B · 云端托管（前后端分离，推荐给评委试用）
 
+已有生产站先按[发布与回退流程](RELEASE.md)切换。直接推送到 main 的自动发布已在仓库配置中关闭。启用受检发布需要预先配置 GitHub 的生产环境变量和凭据，已有 Render 服务还需要在控制台确认自动部署已关闭。部署检查和发布必须使用同一提交。
+
 ### 后端 → Render（Docker，免费档）
+生产 Blueprint 需要已经完成迁移的 PostgreSQL 数据库。首次创建服务时，先在独立环境用目标连接执行 `python -m app.migrate upgrade` 和 `python -m app.migrate check`，然后创建服务并取得部署钩子。仅单容器本地使用时，Docker 和 Compose 默认会先启动独立的迁移进程。
+
 1. Render → **New → Blueprint**，选本仓库（会读取根目录 `render.yaml`）。或手动新建 **Web Service**：Runtime=Docker、Dockerfile=`backend/Dockerfile`、Context=`backend`、Health Check=`/api/ready`。
 2. 在 Dashboard 填环境变量：`DEEPSEEK_API_KEY`、`XF_APP_ID`、`XF_API_KEY`、`XF_API_SECRET`、`CORS_ORIGINS=<你的前端域名>`、`DATABASE_URL=<Postgres 连接串>`（见下「数据持久化」）。
 3. 容器会自动绑定 Render 注入的 `$PORT`。
@@ -88,7 +92,7 @@ DeepSeek 统一使用官方滚动名称 `deepseek-flash`（当前对应 V4.1 Fla
 - **持久化（接 Postgres）**：默认 SQLite 在 Render 免费档是临时的（重启即重置）。要数据不丢：
   1. 在 [Neon](https://neon.tech) 或 [Supabase](https://supabase.com) 建一个**免费 Postgres**，复制连接串（形如 `postgresql://user:pass@host/db`）。
   2. 在 Render 后端的环境变量里设 `DATABASE_URL=<该连接串>`，保存后会重部署。
-  3. 表会自动创建（无需手动建表）。之后生词本 / 记录就**跨重启保留**了。
+  3. 先备份，再用同一数据库地址执行[版本迁移和检查](../backend/migrations/README.md)。生产工作流中该步骤早于 Render 部署。应用启动只检查版本，已有表和历史数据由迁移流程处理。
 
 后端同时安装 Psycopg 3 与 Psycopg 2 的二进制驱动，支持 `postgresql://`、`postgresql+psycopg://` 和 `postgresql+psycopg2://` 连接串，无需修改已有数据库地址。CI 会用这些 URL 加载真实驱动（不连接数据库），避免仅测试 SQLite 时漏掉生产依赖。
 

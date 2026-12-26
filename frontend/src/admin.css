@@ -20,6 +20,28 @@
 .admin-voice-summary>div{background:#faf5ee;padding:10px 12px;border:1px solid var(--admin-line);border-radius:8px}
 .admin-voice-summary dt{font-size:12px;color:var(--admin-muted)}
 .admin-voice-summary dd{margin:2px 0 0;font-size:22px;font-weight:800;font-variant-numeric:tabular-nums}
+.admin-rounds{margin-bottom:14px}
+.admin-round-breakdown{display:grid;grid-template-columns:minmax(90px,auto) minmax(0,1fr);gap:24px;align-items:center;padding:2px 18px 4px}
+.admin-round-total{border-right:1px solid var(--admin-line);padding-right:24px;color:var(--admin-muted)}
+.admin-round-total strong{font-size:32px;line-height:1.15;color:var(--admin-ink);font-variant-numeric:tabular-nums}
+.admin-round-bar{display:flex;border-radius:4px;overflow:hidden;height:8px;gap:2px}
+.admin-rounds [data-tone="complete"]{background:#29816c}
+.admin-rounds [data-tone="recovered"]{background:#c58b30}
+.admin-rounds [data-tone="failed"]{background:#bd4836}
+.admin-rounds [data-tone="cancelled"]{background:#998477}
+.admin-rounds [data-tone="incomplete"]{background:repeating-linear-gradient(120deg,#d3c7bb 0 2px,#f3e9dd 2px 4px)}
+.admin-rounds dl{display:flex;flex-wrap:wrap;gap:6px 24px;margin:12px 0 0}
+.admin-rounds dl>div,.admin-rounds dt{display:flex;gap:6px;align-items:center}
+.admin-rounds dt{font-size:12px;color:var(--admin-muted)}
+.admin-rounds dt i{width:8px;height:8px;border-radius:50%}
+.admin-rounds dd{margin:0;font-weight:800;font-variant-numeric:tabular-nums}
+.admin-panel.admin-collector dl{grid-template-columns:repeat(4,minmax(0,1fr));padding-bottom:0}
+@media(max-width:720px){
+  .admin-round-breakdown{grid-template-columns:minmax(0,1fr);gap:12px}
+  .admin-round-total{border:0}
+  .admin-rounds dl,.admin-panel.admin-collector dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .admin-rounds dl>div{justify-content:space-between}
+}
 .admin-activation{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:14px;padding:14px 18px}
 .admin-activation h2{font-size:15px;margin:0 0 5px;font-weight:800}
 .admin-activation p{margin:0;color:var(--admin-muted);line-height:1.6}

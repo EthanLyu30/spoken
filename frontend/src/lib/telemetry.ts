@@ -86,7 +86,11 @@ async function sendTiming(fetcher: typeof fetch, payload: object): Promise<Respo
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
     const post = (body: object) => fetcher(`${BASE}/api/telemetry/client`, {
-      method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      // A safelisted Accept header advertises discard receipts without a
+      // cross-origin preflight or a payload change for older collectors.
+      method: "POST", headers: {
+        "Content-Type": "text/plain;charset=UTF-8", Accept: "application/vnd.spoken.telemetry-receipt.v2",
+      },
       credentials: "omit", body: JSON.stringify(body), signal: controller.signal, keepalive: true,
     });
     const result = await post(payload);

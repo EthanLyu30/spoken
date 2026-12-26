@@ -152,6 +152,50 @@ it("retains the same event through a network error and a queue-only 202", async 
   expect(pending()).toHaveLength(0);
 });
 
+it("accepts an explicit policy discard and immediately advances to the next failure", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 202, headers: { "X-Telemetry-Stored": "discarded" } }))
+    .mockResolvedValueOnce(stored());
+  vi.stubGlobal("fetch", fetcher);
+  testRun.__TEST_RUN_ID__ = "at-capacity";
+  start();
+  reportFailure();
+  delete testRun.__TEST_RUN_ID__;
+  reportFailure();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pending()).toHaveLength(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  const [marked, regular] = fetcher.mock.calls.map(([, init]) => JSON.parse(init.body));
+  expect(marked.test_run_id).toBe("at-capacity");
+  expect(regular.test_run_id).toBeUndefined();
+  expect(regular.is_replay).toBe(false);
+  expect(fetcher.mock.calls[0][1].headers.Accept).toBe("application/vnd.spoken.telemetry-receipt.v2");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("backs off on a failed write or an unknown receipt before accepting a terminal discard", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "X-Telemetry-Stored": "discarded" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 202, headers: { "X-Telemetry-Stored": "queued" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 202, headers: { "X-Telemetry-Stored": "discarded" } }));
+  vi.stubGlobal("fetch", fetcher);
+  start();
+  reportFailure();
+  await vi.advanceTimersByTimeAsync(749);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(pending()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(pending()).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(pending()).toHaveLength(0);
+  const [first, retry, final] = fetcher.mock.calls.map(([, init]) => JSON.parse(init.body));
+  expect(retry).toEqual({ ...first, is_replay: true });
+  expect(final).toEqual(retry);
+});
+
 it("honors Retry-After for a stored failure even when an online event fires", async () => {
   const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "2" } }))
     .mockImplementation(() => Promise.resolve(stored()));
